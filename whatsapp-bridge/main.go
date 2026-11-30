@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -31,6 +33,27 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// The local HTTP API listens on the loopback interface only.
+const (
+	restListenHost    = "127.0.0.1"
+	defaultRESTPort   = 8080
+	storeDir          = "store"
+	bridgeHeader      = "X-WhatsApp-Bridge"
+	bridgeHeaderValue = "1"
+)
+
+// restPort returns the loopback port for the local API (WHATSAPP_BRIDGE_PORT overrides).
+func restPort() int {
+	if v := os.Getenv("WHATSAPP_BRIDGE_PORT"); v != "" {
+		var p int
+		if _, err := fmt.Sscanf(v, "%d", &p); err == nil && p > 0 && p < 65536 {
+			return p
+		}
+		fmt.Printf("Ignoring invalid WHATSAPP_BRIDGE_PORT=%q\n", v)
+	}
+	return defaultRESTPort
+}
+
 // Message represents a chat message for our client
 type Message struct {
 	Time      time.Time
@@ -49,7 +72,7 @@ type MessageStore struct {
 // Initialize message store
 func NewMessageStore() (*MessageStore, error) {
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll(storeDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
@@ -397,7 +420,8 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 
 	// Check for document message
 	if doc := msg.GetDocumentMessage(); doc != nil {
-		filename := doc.GetFileName()
+		// The file name is chosen by the sender, so treat it as untrusted.
+		filename := sanitizeFilename(doc.GetFileName())
 		if filename == "" {
 			filename = "document_" + time.Now().Format("20060102_150405")
 		}
@@ -561,8 +585,16 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var fileLength uint64
 	var err error
 
-	// First, check if we already have this file
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
+	// Validate the chat JID before it is used to build a filesystem path.
+	parsedJID, err := types.ParseJID(chatJID)
+	if err != nil || parsedJID.User == "" || parsedJID.Server == "" {
+		return false, "", "", "", fmt.Errorf("invalid chat JID")
+	}
+	chatDirName := sanitizeFilename(strings.ReplaceAll(parsedJID.String(), ":", "_"))
+	if chatDirName == "" {
+		return false, "", "", "", fmt.Errorf("invalid chat JID")
+	}
+	chatDir := filepath.Join(storeDir, chatDirName)
 	localPath := ""
 
 	// Get media info from the database
@@ -585,18 +617,32 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("not a media message")
 	}
 
+	// The stored file name may come from a remote sender (or from rows written by
+	// older versions of this bridge), so sanitize it again before use.
+	filename = sanitizeFilename(filename)
+	if filename == "" {
+		filename = fmt.Sprintf("%s_%s", mediaType, sanitizeFilename(messageID))
+	}
+
 	// Create directory for the chat if it doesn't exist
-	if err := os.MkdirAll(chatDir, 0755); err != nil {
+	if err := os.MkdirAll(chatDir, 0700); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
 
 	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
+	localPath = filepath.Join(chatDir, filename)
 
-	// Get absolute path
+	// Get absolute path and make sure it stays inside the store directory
 	absPath, err := filepath.Abs(localPath)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to get absolute path: %v", err)
+	}
+	absStore, err := filepath.Abs(storeDir)
+	if err != nil {
+		return false, "", "", "", fmt.Errorf("failed to resolve store directory: %v", err)
+	}
+	if rel, err := filepath.Rel(absStore, absPath); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false, "", "", "", fmt.Errorf("refusing to write outside the store directory")
 	}
 
 	// Check if file already exists
@@ -641,14 +687,22 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(downloader)
+	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
 
 	// Save the downloaded media to file
-	if err := os.WriteFile(localPath, mediaData, 0644); err != nil {
-		return false, "", "", "", fmt.Errorf("failed to save media file: %v", err)
+	// O_EXCL: never follow or overwrite a pre-existing file (e.g. a planted symlink).
+	f, err := os.OpenFile(localPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return false, "", "", "", fmt.Errorf("failed to create media file: %v", err)
+	}
+	_, werr := f.Write(mediaData)
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(localPath)
+		return false, "", "", "", fmt.Errorf("failed to save media file: %v", errors.Join(werr, cerr))
 	}
 
 	fmt.Printf("Successfully downloaded %s media to %s (%d bytes)\n", mediaType, absPath, len(mediaData))
@@ -675,16 +729,89 @@ func extractDirectPathFromURL(url string) string {
 	return "/" + pathPart
 }
 
-// Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
-	// Handler for sending messages
-	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
-		// Only allow POST requests
+// sanitizeFilename reduces an untrusted name to a single safe path component.
+// It returns "" if nothing usable is left.
+func sanitizeFilename(name string) string {
+	name = strings.ReplaceAll(name, "\\", "/")
+	name = filepath.Base(name)
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r < 0x20 || r == 0x7f:
+			// drop control characters
+		case r == '/' || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|':
+			b.WriteRune('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	out = strings.TrimLeft(out, ".")
+	if out == "" || out == "." || out == ".." {
+		return ""
+	}
+	if len(out) > 200 {
+		ext := filepath.Ext(out)
+		if len(ext) > 20 {
+			ext = ""
+		}
+		out = out[:200-len(ext)] + ext
+	}
+	return out
+}
+
+// isLoopbackHost reports whether an HTTP Host header names this machine's
+// loopback interface. Rejecting other hosts blocks DNS-rebinding attacks from
+// web pages open in a local browser.
+func isLoopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// localOnly wraps a handler with checks that make it usable only by local,
+// non-browser clients such as the MCP server.
+func localOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// Lets the MCP server confirm it is talking to this bridge, not another local service.
+		w.Header().Set(bridgeHeader, bridgeHeaderValue)
+		if !isLoopbackHost(r.Host) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		// Browsers always send Origin on cross-site POSTs; the MCP client never does.
+		if r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "" {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		// Requiring JSON forces a CORS preflight for any browser-originated request.
+		if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(strings.ToLower(ct), "application/json") {
+			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+		next(w, r)
+	}
+}
 
+// Start a REST API server to expose the WhatsApp client functionality.
+// It listens on the loopback interface only.
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, host string, port int) {
+	mux := http.NewServeMux()
+
+	// Handler for sending messages
+	mux.HandleFunc("/api/send", localOnly(func(w http.ResponseWriter, r *http.Request) {
 		// Parse the request body
 		var req SendMessageRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -721,16 +848,10 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			Success: success,
 			Message: message,
 		})
-	})
+	}))
 
 	// Handler for downloading media
-	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
-		// Only allow POST requests
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-
+	mux.HandleFunc("/api/download", localOnly(func(w http.ResponseWriter, r *http.Request) {
 		// Parse the request body
 		var req DownloadMediaRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -772,15 +893,31 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			Filename: filename,
 			Path:     path,
 		})
-	})
+	}))
 
-	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
-	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
+	serverAddr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	srv := &http.Server{
+		Addr:              serverAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      2 * time.Minute,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
 
-	// Run server in a goroutine so it doesn't block
+	// Bind synchronously so a port conflict is reported immediately.
+	ln, err := net.Listen("tcp", serverAddr)
+	if err != nil {
+		fmt.Printf("\n!!! REST API server could NOT start on %s: %v\n", serverAddr, err)
+		fmt.Printf("!!! Message sync continues, but the local API (send/download) is unavailable.\n")
+		fmt.Printf("!!! Set WHATSAPP_BRIDGE_PORT to a free port (and the same value for the MCP server).\n\n")
+		return
+	}
+	fmt.Printf("Starting local-only REST API server on http://%s...\n", serverAddr)
+
 	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()
@@ -795,28 +932,24 @@ func main() {
 	dbLog := waLog.Stdout("Database", "INFO", true)
 
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll(storeDir, 0700); err != nil {
 		logger.Errorf("Failed to create store directory: %v", err)
 		return
 	}
 
-	container, err := sqlstore.New("sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	ctx := context.Background()
+	container, err := sqlstore.New(ctx, "sqlite3", "file:"+storeDir+"/whatsapp.db?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
 	}
 
-	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice()
+	// Get device store - This contains session information.
+	// GetFirstDevice returns a fresh (unsaved) device when none exists yet.
+	deviceStore, err := container.GetFirstDevice(ctx)
 	if err != nil {
-		if err == sql.ErrNoRows {
-			// No device exists, create one
-			deviceStore = container.NewDevice()
-			logger.Infof("Created new device")
-		} else {
-			logger.Errorf("Failed to get device: %v", err)
-			return
-		}
+		logger.Errorf("Failed to get device: %v", err)
+		return
 	}
 
 	// Create client instance
@@ -859,7 +992,11 @@ func main() {
 	// Connect to WhatsApp
 	if client.Store.ID == nil {
 		// No ID stored, this is a new client, need to pair with phone
-		qrChan, _ := client.GetQRChannel(context.Background())
+		qrChan, err := client.GetQRChannel(ctx)
+		if err != nil {
+			logger.Errorf("Failed to get QR channel: %v", err)
+			return
+		}
 		err = client.Connect()
 		if err != nil {
 			logger.Errorf("Failed to connect: %v", err)
@@ -867,13 +1004,20 @@ func main() {
 		}
 
 		// Print QR code for pairing with phone
+	qrLoop:
 		for evt := range qrChan {
-			if evt.Event == "code" {
-				fmt.Println("\nScan this QR code with your WhatsApp app:")
+			switch evt.Event {
+			case "code":
+				fmt.Println("\nScan this QR code with your WhatsApp app (Settings > Linked devices):")
 				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-			} else if evt.Event == "success" {
+			case "success":
 				connected <- true
-				break
+				break qrLoop
+			default:
+				// timeout, err-client-outdated, err-scanned-without-multidevice, error, ...
+				logger.Errorf("Pairing failed: %s %v", evt.Event, evt.Error)
+				client.Disconnect()
+				return
 			}
 		}
 
@@ -906,7 +1050,7 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	startRESTServer(client, messageStore, restListenHost, restPort())
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -973,7 +1117,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(jid)
+			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -988,7 +1132,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(jid)
+		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
 		if err == nil && contact.FullName != "" {
 			name = contact.FullName
 		} else if sender != "" {

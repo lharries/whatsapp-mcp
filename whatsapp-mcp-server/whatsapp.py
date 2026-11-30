@@ -1,4 +1,6 @@
 import sqlite3
+import sys
+import builtins
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
@@ -8,7 +10,24 @@ import json
 import audio
 
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
-WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
+# The bridge listens on 127.0.0.1 only; keep WHATSAPP_BRIDGE_PORT in sync with the bridge.
+WHATSAPP_BRIDGE_PORT = int(os.environ.get("WHATSAPP_BRIDGE_PORT", "8080"))
+WHATSAPP_API_BASE_URL = f"http://127.0.0.1:{WHATSAPP_BRIDGE_PORT}/api"
+
+
+def print(*args, **kwargs):  # noqa: A001 - stdout is the MCP stdio channel; log to stderr instead
+    kwargs.setdefault("file", sys.stderr)
+    builtins.print(*args, **kwargs)
+
+
+def _post_bridge(path: str, payload: dict, timeout: float) -> requests.Response:
+    """POST to the local bridge and make sure the reply really comes from it."""
+    response = requests.post(f"{WHATSAPP_API_BASE_URL}/{path}", json=payload, timeout=timeout)
+    if response.headers.get("X-WhatsApp-Bridge") != "1":
+        raise requests.RequestException(
+            f"service on port {WHATSAPP_BRIDGE_PORT} is not the WhatsApp bridge (is another app using this port?)"
+        )
+    return response
 
 @dataclass
 class Message:
@@ -634,7 +653,7 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
             "message": message,
         }
         
-        response = requests.post(url, json=payload)
+        response = _post_bridge(url.rsplit("/", 1)[1], payload, timeout=120)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -668,7 +687,7 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = _post_bridge(url.rsplit("/", 1)[1], payload, timeout=120)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -708,7 +727,7 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = _post_bridge(url.rsplit("/", 1)[1], payload, timeout=120)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -741,7 +760,7 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
             "chat_jid": chat_jid
         }
         
-        response = requests.post(url, json=payload)
+        response = _post_bridge(url.rsplit("/", 1)[1], payload, timeout=120)
         
         if response.status_code == 200:
             result = response.json()
