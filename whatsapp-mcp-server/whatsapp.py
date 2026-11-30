@@ -7,6 +7,7 @@ import threading
 import time
 import requests
 import json
+import re
 import audio
 import sys
 
@@ -50,11 +51,128 @@ def modo_de_envio(caminho: str) -> str:
     return "nenhum"
 
 
-MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
+STORE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store')
+MESSAGES_DB_PATH = os.path.join(STORE_DIR, 'messages.db')
 # Agenda que a própria bridge mantém (nome salvo e nome de perfil de quem fala nos grupos)
-CONTACTS_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'whatsapp.db')
+CONTACTS_DB_PATH = os.path.join(STORE_DIR, 'whatsapp.db')
+# Token da API local que a ponte nova gera sozinha na 1ª partida (a ponte antiga não tem)
+API_TOKEN_PATH = os.path.join(STORE_DIR, 'api_token')
 # 8080 é a porta do CRM local; a bridge escuta só em 127.0.0.1:8741
 WHATSAPP_API_BASE_URL = "http://127.0.0.1:8741/api"
+
+# (conexão, leitura) nas chamadas à ponte. A leitura é longa porque a ponte sobe a mídia ao
+# WhatsApp antes de responder; sem limite nenhum, uma ponte travada prendia o MCP para sempre.
+TEMPO_PONTE = (5, 300)
+# Envio com arquivo: a ponte pode levar até 10 min (WriteTimeout dela); esperar menos dava
+# "pode ter saído" com o envio ainda em curso, e quem reenviasse duplicaria.
+TEMPO_PONTE_ARQUIVO = (5, 660)
+ERRO_INCERTO = ("Tempo esgotado esperando a ponte. A mensagem pode ter saído: confira na conversa "
+                "antes de mandar de novo.")
+ERRO_SEM_CONEXAO = "A ponte não atendeu a tempo; nada foi enviado."
+# Resposta que não é JSON (o erro do requests herda do json, mas com simplejson instalado não).
+_ERROS_DE_JSON = (json.JSONDecodeError, requests.exceptions.JSONDecodeError)
+
+# Teto das listagens: o pedido vem do modelo, e LIMIT -1 no SQLite é "sem limite" (a tabela inteira).
+LIMITE_MAXIMO = 200
+# Contexto em volta de cada mensagem do list_messages (cada uma multiplica a saída).
+CONTEXTO_MAXIMO = 20
+
+
+def _inteiro_nao_negativo(nome: str, valor) -> int:
+    try:
+        numero = int(valor)
+    except (TypeError, ValueError):
+        raise ValueError(f"'{nome}' tem de ser um número inteiro, veio {valor!r}")
+    if numero < 0:
+        raise ValueError(f"'{nome}' tem de ser 0 ou mais, veio {numero}")
+    return numero
+
+
+def _paginacao(limit, page) -> Tuple[int, int]:
+    """(limit, page) conferidos: negativo é recusado; limit acima do teto vira o teto."""
+    limit = _inteiro_nao_negativo("limit", limit)
+    page = _inteiro_nao_negativo("page", page)
+    return min(limit, LIMITE_MAXIMO), page
+
+
+def _teto(nome: str, valor, maximo: int) -> int:
+    return min(_inteiro_nao_negativo(nome, valor), maximo)
+
+
+# ---------------------------------------------------------------- token da API da ponte
+
+_token = {"lido": False, "valor": None}
+_token_trava = threading.Lock()
+_TOKEN_VALIDO = re.compile(r"[\x21-\x7e]{1,512}")
+
+
+def _ler_token() -> Optional[str]:
+    """WHATSAPP_BRIDGE_TOKEN, senão o store/api_token; None se não há (ponte antiga)."""
+    valor = os.environ.get("WHATSAPP_BRIDGE_TOKEN", "").strip()
+    if not valor:
+        try:
+            with open(API_TOKEN_PATH, "rb") as f:
+                valor = f.read(4096).decode("utf-8", "replace").strip()
+        except OSError:
+            return None
+    if not valor:
+        return None
+    if not _TOKEN_VALIDO.fullmatch(valor):
+        _log("Token da ponte com formato estranho: ignorado")   # nunca o valor no log
+        return None
+    return valor
+
+
+def token_da_ponte(reler: bool = False) -> Optional[str]:
+    """Token da API da ponte, lido uma vez e guardado; reler=True lê de novo (depois de um 401)."""
+    with _token_trava:
+        if reler or not _token["lido"]:
+            _token.update(lido=True, valor=_ler_token())
+        return _token["valor"]
+
+
+def cabecalho_da_ponte(token: Optional[str]) -> dict:
+    """Sem token (ponte antiga) vai sem o cabeçalho, como antes."""
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def _post_ponte(caminho: str, payload: dict, tempo=None) -> requests.Response:
+    """POST na ponte com o token. Em 401 relê o token (a ponte pode ter gerado outro) e tenta 1 vez mais.
+
+    Repetir é seguro: no 401 a ponte recusa antes de fazer qualquer coisa.
+    """
+    url = f"{WHATSAPP_API_BASE_URL}{caminho}"
+    token = token_da_ponte()
+    response = requests.post(url, json=payload, headers=cabecalho_da_ponte(token), timeout=tempo or TEMPO_PONTE)
+    if response.status_code == 401:
+        novo = token_da_ponte(reler=True)
+        if novo != token:
+            response = requests.post(url, json=payload, headers=cabecalho_da_ponte(novo), timeout=tempo or TEMPO_PONTE)
+    return response
+
+
+# ---------------------------------------------------------------- esquema novo do messages.db
+
+@dataclass(frozen=True)
+class Esquema:
+    """O que a ponte nova acrescenta ao messages.db. A antiga não tem nada disso, e tudo tem de
+    funcionar sem: a coluna que falta vira NULL na consulta e a tabela que falta não é lida."""
+    editada: bool = False    # messages.edited_at
+    apagada: bool = False    # messages.deleted_at
+    reacoes: bool = False    # tabela reactions
+
+
+def esquema_do_banco(conn: sqlite3.Connection) -> Esquema:
+    """Olha o banco desta conexão (duas consultas pequenas): a ponte pode ser trocada com o MCP no ar."""
+    try:
+        colunas = {linha[1] for linha in conn.execute("PRAGMA table_info(messages)")}
+        reacoes = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reactions'"
+        ).fetchone() is not None
+    except sqlite3.Error:
+        return Esquema()
+    return Esquema("edited_at" in colunas, "deleted_at" in colunas, reacoes)
+
 
 @dataclass
 class Message:
@@ -66,6 +184,9 @@ class Message:
     id: str
     chat_name: Optional[str] = None
     media_type: Optional[str] = None
+    edited_at: Optional[str] = None
+    deleted_at: Optional[str] = None
+    reactions: List[Tuple[str, str]] = field(default_factory=list)   # (emoji, quem reagiu)
 
     def __post_init__(self):
         if self.chat_name is not None:
@@ -79,6 +200,7 @@ class Chat:
     last_message: Optional[str] = None
     last_sender: Optional[str] = None
     last_is_from_me: Optional[bool] = None
+    last_message_id: Optional[str] = None
 
     def __post_init__(self):
         self.name = display_chat_name(self.jid, self.name)
@@ -231,8 +353,103 @@ def display_chat_name(jid: str, stored_name: Optional[str]) -> Optional[str]:
 def _in(column: str, values: List[str]) -> str:
     return f"{column} IN ({','.join('?' * len(values))})"
 
-def format_message(message: Message, show_chat_info: bool = True) -> None:
-    """Print a single message with consistent formatting."""
+
+# ---------------------------------------------------------------- montagem das consultas
+
+def _colunas_da_mensagem(esq: Esquema, m: str = "messages", c: str = "chats") -> str:
+    """As 10 colunas de _mensagem_da_linha; edited_at/deleted_at viram NULL na ponte antiga."""
+    editada = f"{m}.edited_at" if esq.editada else "NULL"
+    apagada = f"{m}.deleted_at" if esq.apagada else "NULL"
+    return (f"{m}.timestamp, {m}.sender, {c}.name, {m}.content, {m}.is_from_me, {c}.jid, {m}.id, "
+            f"{m}.media_type, {editada}, {apagada}")
+
+
+def _mensagem_da_linha(r) -> Message:
+    return Message(
+        timestamp=datetime.fromisoformat(r[0]),
+        sender=r[1],
+        chat_name=r[2],
+        content=r[3],
+        is_from_me=r[4],
+        chat_jid=r[5],
+        id=r[6],
+        media_type=r[7],
+        edited_at=r[8],
+        deleted_at=r[9],
+    )
+
+
+def _mesma_conversa(a: str, b: str) -> bool:
+    """A mesma pessoa pode estar gravada por telefone e por LID."""
+    if a == b:
+        return True
+    pessoa = ('@s.whatsapp.net', '@lid')
+    return a.endswith(pessoa) and b.endswith(pessoa) and phone_of(a) == phone_of(b)
+
+
+def _anexar_reacoes(conn: sqlite3.Connection, esq: Esquema, mensagens: List[Message]) -> None:
+    """Preenche Message.reactions pela tabela reactions (só a ponte nova tem)."""
+    if not esq.reacoes or not mensagens:
+        return
+    ids = sorted({m.id for m in mensagens})
+    por_id = {}
+    for i in range(0, len(ids), 500):   # abaixo do limite de parâmetros do SQLite antigo (999)
+        lote = ids[i:i + 500]
+        for mid, chat, quem, emoji in conn.execute(
+            f"SELECT message_id, chat_jid, sender, emoji FROM reactions WHERE {_in('message_id', lote)} "
+            "ORDER BY timestamp, sender", lote
+        ):
+            if emoji:   # vazio = reação tirada (a ponte já apaga a linha; aqui é só reforço)
+                por_id.setdefault(mid, []).append((chat or "", quem or "", emoji))
+    for m in mensagens:
+        m.reactions = [(emoji, quem) for chat, quem, emoji in por_id.get(m.id, [])
+                       if _mesma_conversa(chat, m.chat_jid)]
+
+
+# Última mensagem de verdade: a de maior horário e, no empate, a gravada por último (rowid).
+# Antes era "messages.timestamp = chats.last_message_time": repetia a conversa quando duas
+# mensagens tinham o mesmo horário e perdia a última quando os dois campos divergiam.
+# Usa o índice idx_messages_chat_ts (chat_jid, timestamp), que já leva o rowid.
+_JUNTA_ULTIMA = """
+    LEFT JOIN messages m ON m.rowid = (
+        SELECT rowid FROM messages
+        WHERE chat_jid = c.jid
+        ORDER BY timestamp DESC, rowid DESC
+        LIMIT 1
+    )
+"""
+
+
+def _colunas_da_ultima(esq: Esquema, incluir: bool) -> str:
+    """As 6 colunas da última mensagem de _chat_da_linha; sem o JOIN, todas NULL."""
+    if not incluir:
+        return "NULL, NULL, NULL, NULL, NULL, NULL"   # sem o JOIN a tabela m não existe na consulta
+    editada = "m.edited_at" if esq.editada else "NULL"
+    apagada = "m.deleted_at" if esq.apagada else "NULL"
+    return f"m.content, m.sender, m.is_from_me, m.id, {editada}, {apagada}"
+
+
+def _texto_com_marcas(conteudo: Optional[str], editada, apagada) -> Optional[str]:
+    if conteudo is None and not editada and not apagada:
+        return None
+    return f"{'[apagada] ' if apagada else ''}{conteudo or ''}{' (editada)' if editada else ''}"
+
+
+def _chat_da_linha(r) -> Chat:
+    """Linha de: c.jid, c.name, c.last_message_time + _colunas_da_ultima."""
+    return Chat(
+        jid=r[0],
+        name=r[1],
+        last_message_time=datetime.fromisoformat(r[2]) if r[2] else None,
+        last_message=_texto_com_marcas(r[3], r[7], r[8]),
+        last_sender=r[4],
+        last_is_from_me=r[5],
+        last_message_id=r[6],
+    )
+
+
+def format_message(message: Message, show_chat_info: bool = True) -> str:
+    """Uma mensagem por linha, sempre com o ID (para dar para citar ao responder)."""
     output = ""
 
     if show_chat_info and message.chat_name:
@@ -240,18 +457,25 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
     else:
         output += f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] "
 
-    content_prefix = ""
-    if hasattr(message, 'media_type') and message.media_type:
-        content_prefix = f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
+    ident = f"Message ID: {message.id} - Chat JID: {message.chat_jid}"
+    if getattr(message, 'media_type', None):
+        content_prefix = f"[{message.media_type} - {ident}] "
+    else:
+        content_prefix = f"[{ident}] "
+    apagada = "[apagada] " if getattr(message, 'deleted_at', None) else ""
+    editada = " (editada)" if getattr(message, 'edited_at', None) else ""
 
     try:
         sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
-        output += f"From: {sender_name}: {content_prefix}{message.content}\n"
+        output += f"From: {sender_name}: {content_prefix}{apagada}{message.content or ''}{editada}\n"
+        reacoes = getattr(message, 'reactions', None)
+        if reacoes:
+            output += "    reações: " + ", ".join(f"{emoji} {get_sender_name(quem)}" for emoji, quem in reacoes) + "\n"
     except Exception as e:
         _log(f"Error formatting message: {e}")
     return output
 
-def format_messages_list(messages: List[Message], show_chat_info: bool = True) -> None:
+def format_messages_list(messages: List[Message], show_chat_info: bool = True) -> str:
     output = ""
     if not messages:
         output += "No messages to display."
@@ -274,12 +498,16 @@ def list_messages(
     context_after: int = 1
 ) -> List[Message]:
     """Get messages matching the specified criteria with optional context."""
+    limit, page = _paginacao(limit, page)
+    context_before = _teto("context_before", context_before, CONTEXTO_MAXIMO)
+    context_after = _teto("context_after", context_after, CONTEXTO_MAXIMO)
     try:
         conn = conectar(MESSAGES_DB_PATH)
         cursor = conn.cursor()
+        esq = esquema_do_banco(conn)
 
         # Build base query
-        query_parts = ["SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type FROM messages"]
+        query_parts = [f"SELECT {_colunas_da_mensagem(esq)} FROM messages"]
         query_parts.append("JOIN chats ON messages.chat_jid = chats.jid")
         where_clauses = []
         params = []
@@ -326,21 +554,7 @@ def list_messages(
         params.extend([limit, offset])
 
         cursor.execute(" ".join(query_parts), tuple(params))
-        messages = cursor.fetchall()
-
-        result = []
-        for msg in messages:
-            message = Message(
-                timestamp=datetime.fromisoformat(msg[0]),
-                sender=msg[1],
-                chat_name=msg[2],
-                content=msg[3],
-                is_from_me=msg[4],
-                chat_jid=msg[5],
-                id=msg[6],
-                media_type=msg[7]
-            )
-            result.append(message)
+        result = [_mensagem_da_linha(r) for r in cursor.fetchall()]
 
         if include_context and result:
             # Add context for each message
@@ -353,6 +567,7 @@ def list_messages(
 
             return format_messages_list(messages_with_context, show_chat_info=True)
 
+        _anexar_reacoes(conn, esq, result)
         # Format and display messages without context
         return format_messages_list(result, show_chat_info=True)
 
@@ -370,13 +585,17 @@ def get_message_context(
     after: int = 5
 ) -> MessageContext:
     """Get context around a specific message."""
+    before = _teto("before", before, LIMITE_MAXIMO)
+    after = _teto("after", after, LIMITE_MAXIMO)
     try:
         conn = conectar(MESSAGES_DB_PATH)
         cursor = conn.cursor()
+        esq = esquema_do_banco(conn)
+        colunas = _colunas_da_mensagem(esq)
 
         # Get the target message first
-        cursor.execute("""
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type
+        cursor.execute(f"""
+            SELECT {colunas}
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.id = ?
@@ -386,62 +605,32 @@ def get_message_context(
         if not msg_data:
             raise ValueError(f"Message with ID {message_id} not found")
 
-        target_message = Message(
-            timestamp=datetime.fromisoformat(msg_data[0]),
-            sender=msg_data[1],
-            chat_name=msg_data[2],
-            content=msg_data[3],
-            is_from_me=msg_data[4],
-            chat_jid=msg_data[5],
-            id=msg_data[6],
-            media_type=msg_data[8]
-        )
+        target_message = _mensagem_da_linha(msg_data)
+        chat, quando = msg_data[5], msg_data[0]   # chats.jid = messages.chat_jid; horário cru do banco
 
         # Get messages before
-        cursor.execute("""
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type
+        cursor.execute(f"""
+            SELECT {colunas}
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.chat_jid = ? AND messages.timestamp < ?
             ORDER BY messages.timestamp DESC
             LIMIT ?
-        """, (msg_data[7], msg_data[0], before))
-
-        before_messages = []
-        for msg in cursor.fetchall():
-            before_messages.append(Message(
-                timestamp=datetime.fromisoformat(msg[0]),
-                sender=msg[1],
-                chat_name=msg[2],
-                content=msg[3],
-                is_from_me=msg[4],
-                chat_jid=msg[5],
-                id=msg[6],
-                media_type=msg[7]
-            ))
+        """, (chat, quando, before))
+        before_messages = [_mensagem_da_linha(r) for r in cursor.fetchall()]
 
         # Get messages after
-        cursor.execute("""
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type
+        cursor.execute(f"""
+            SELECT {colunas}
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.chat_jid = ? AND messages.timestamp > ?
             ORDER BY messages.timestamp ASC
             LIMIT ?
-        """, (msg_data[7], msg_data[0], after))
+        """, (chat, quando, after))
+        after_messages = [_mensagem_da_linha(r) for r in cursor.fetchall()]
 
-        after_messages = []
-        for msg in cursor.fetchall():
-            after_messages.append(Message(
-                timestamp=datetime.fromisoformat(msg[0]),
-                sender=msg[1],
-                chat_name=msg[2],
-                content=msg[3],
-                is_from_me=msg[4],
-                chat_jid=msg[5],
-                id=msg[6],
-                media_type=msg[7]
-            ))
+        _anexar_reacoes(conn, esq, [target_message, *before_messages, *after_messages])
 
         return MessageContext(
             message=target_message,
@@ -465,38 +654,34 @@ def list_chats(
     sort_by: str = "last_active"
 ) -> List[Chat]:
     """Get chats matching the specified criteria."""
+    limit, page = _paginacao(limit, page)
     try:
         conn = conectar(MESSAGES_DB_PATH)
         cursor = conn.cursor()
+        esq = esquema_do_banco(conn)
 
         # Build base query
-        query_parts = ["""
+        query_parts = [f"""
             SELECT
-                chats.jid,
-                chats.name,
-                chats.last_message_time,
-                {last_columns}
-            FROM chats
-        """.format(last_columns=(
-            "messages.content as last_message, messages.sender as last_sender, messages.is_from_me as last_is_from_me"
-            if include_last_message else "NULL, NULL, NULL"  # sem o JOIN a tabela messages não existe na consulta
-        ))]
+                c.jid,
+                c.name,
+                c.last_message_time,
+                {_colunas_da_ultima(esq, include_last_message)}
+            FROM chats c
+        """]
 
         if include_last_message:
-            query_parts.append("""
-                LEFT JOIN messages ON chats.jid = messages.chat_jid
-                AND chats.last_message_time = messages.timestamp
-            """)
+            query_parts.append(_JUNTA_ULTIMA)
 
         where_clauses = []
         params = []
 
         if query:
             named = jids_named(query)
-            clause = "LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ?"
+            clause = "LOWER(c.name) LIKE LOWER(?) OR c.jid LIKE ?"
             params.extend([f"%{query}%", f"%{query}%"])
             if named:
-                clause += " OR " + _in("chats.jid", named)
+                clause += " OR " + _in("c.jid", named)
                 params.extend(named)
             where_clauses.append(f"({clause})")
 
@@ -504,30 +689,16 @@ def list_chats(
             query_parts.append("WHERE " + " AND ".join(where_clauses))
 
         # Add sorting
-        order_by = "chats.last_message_time DESC" if sort_by == "last_active" else "chats.name"
+        order_by = "c.last_message_time DESC" if sort_by == "last_active" else "c.name"
         query_parts.append(f"ORDER BY {order_by}")
 
         # Add pagination
-        offset = (page ) * limit
+        offset = page * limit
         query_parts.append("LIMIT ? OFFSET ?")
         params.extend([limit, offset])
 
         cursor.execute(" ".join(query_parts), tuple(params))
-        chats = cursor.fetchall()
-
-        result = []
-        for chat_data in chats:
-            chat = Chat(
-                jid=chat_data[0],
-                name=chat_data[1],
-                last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
-                last_message=chat_data[3],
-                last_sender=chat_data[4],
-                last_is_from_me=chat_data[5]
-            )
-            result.append(chat)
-
-        return result
+        return [_chat_da_linha(r) for r in cursor.fetchall()]
 
     except sqlite3.Error as e:
         _log(f"Database error: {e}")
@@ -589,41 +760,31 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
         limit: Maximum number of chats to return (default 20)
         page: Page number for pagination (default 0)
     """
+    limit, page = _paginacao(limit, page)
     try:
         conn = conectar(MESSAGES_DB_PATH)
         cursor = conn.cursor()
+        esq = esquema_do_banco(conn)
 
+        # Primeiro as conversas (uma linha por conversa: chats.jid é a chave), depois a última
+        # mensagem de cada uma. Antes o JOIN com todas as mensagens + DISTINCT devolvia uma
+        # linha por mensagem diferente, e o LIMIT cortava em conversas repetidas.
         ids, chats_of = sender_values(jid), direct_chat_jids(jid)
         cursor.execute(f"""
-            SELECT DISTINCT
+            SELECT
                 c.jid,
                 c.name,
                 c.last_message_time,
-                m.content as last_message,
-                m.sender as last_sender,
-                m.is_from_me as last_is_from_me
+                {_colunas_da_ultima(esq, True)}
             FROM chats c
-            JOIN messages m ON c.jid = m.chat_jid
-            WHERE {_in("m.sender", ids)} OR {_in("c.jid", chats_of)}
+            {_JUNTA_ULTIMA}
+            WHERE {_in("c.jid", chats_of)}
+                OR c.jid IN (SELECT chat_jid FROM messages WHERE {_in("sender", ids)})
             ORDER BY c.last_message_time DESC
             LIMIT ? OFFSET ?
-        """, (*ids, *chats_of, limit, page * limit))
+        """, (*chats_of, *ids, limit, page * limit))
 
-        chats = cursor.fetchall()
-
-        result = []
-        for chat_data in chats:
-            chat = Chat(
-                jid=chat_data[0],
-                name=chat_data[1],
-                last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
-                last_message=chat_data[3],
-                last_sender=chat_data[4],
-                last_is_from_me=chat_data[5]
-            )
-            result.append(chat)
-
-        return result
+        return [_chat_da_linha(r) for r in cursor.fetchall()]
 
     except sqlite3.Error as e:
         _log(f"Database error: {e}")
@@ -638,22 +799,15 @@ def get_last_interaction(jid: str) -> str:
     try:
         conn = conectar(MESSAGES_DB_PATH)
         cursor = conn.cursor()
+        esq = esquema_do_banco(conn)
         ids, chats_of = sender_values(jid), direct_chat_jids(jid)
 
         cursor.execute(f"""
-            SELECT
-                m.timestamp,
-                m.sender,
-                c.name,
-                m.content,
-                m.is_from_me,
-                c.jid,
-                m.id,
-                m.media_type
+            SELECT {_colunas_da_mensagem(esq, "m", "c")}
             FROM messages m
             JOIN chats c ON m.chat_jid = c.jid
             WHERE {_in("m.sender", ids)} OR {_in("c.jid", chats_of)}
-            ORDER BY m.timestamp DESC
+            ORDER BY m.timestamp DESC, m.rowid DESC
             LIMIT 1
         """, (*ids, *chats_of))
 
@@ -662,17 +816,8 @@ def get_last_interaction(jid: str) -> str:
         if not msg_data:
             return None
 
-        message = Message(
-            timestamp=datetime.fromisoformat(msg_data[0]),
-            sender=msg_data[1],
-            chat_name=msg_data[2],
-            content=msg_data[3],
-            is_from_me=msg_data[4],
-            chat_jid=msg_data[5],
-            id=msg_data[6],
-            media_type=msg_data[7]
-        )
-
+        message = _mensagem_da_linha(msg_data)
+        _anexar_reacoes(conn, esq, [message])
         return format_message(message)
 
     except sqlite3.Error as e:
@@ -688,23 +833,21 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
     try:
         conn = conectar(MESSAGES_DB_PATH)
         cursor = conn.cursor()
+        esq = esquema_do_banco(conn)
 
-        query = """
+        # Sem a última mensagem, as colunas dela vão NULL: pedir m.content sem o JOIN dava
+        # "no such column: m.content", e a conversa sumia (None).
+        query = f"""
             SELECT
                 c.jid,
                 c.name,
                 c.last_message_time,
-                m.content as last_message,
-                m.sender as last_sender,
-                m.is_from_me as last_is_from_me
+                {_colunas_da_ultima(esq, include_last_message)}
             FROM chats c
         """
 
         if include_last_message:
-            query += """
-                LEFT JOIN messages m ON c.jid = m.chat_jid
-                AND c.last_message_time = m.timestamp
-            """
+            query += _JUNTA_ULTIMA
 
         query += " WHERE c.jid = ?"
 
@@ -714,14 +857,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
         if not chat_data:
             return None
 
-        return Chat(
-            jid=chat_data[0],
-            name=chat_data[1],
-            last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
-            last_message=chat_data[3],
-            last_sender=chat_data[4],
-            last_is_from_me=chat_data[5]
-        )
+        return _chat_da_linha(chat_data)
 
     except sqlite3.Error as e:
         _log(f"Database error: {e}")
@@ -736,6 +872,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
     try:
         conn = conectar(MESSAGES_DB_PATH)
         cursor = conn.cursor()
+        esq = esquema_do_banco(conn)
         chats_of = direct_chat_jids(sender_phone_number)
 
         cursor.execute(f"""
@@ -743,13 +880,11 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
                 c.jid,
                 c.name,
                 c.last_message_time,
-                m.content as last_message,
-                m.sender as last_sender,
-                m.is_from_me as last_is_from_me
+                {_colunas_da_ultima(esq, True)}
             FROM chats c
-            LEFT JOIN messages m ON c.jid = m.chat_jid
-                AND c.last_message_time = m.timestamp
+            {_JUNTA_ULTIMA}
             WHERE (c.jid LIKE ? OR {_in("c.jid", chats_of)}) AND c.jid NOT LIKE '%@g.us'
+            ORDER BY c.last_message_time DESC
             LIMIT 1
         """, (f"%{sender_phone_number}%", *chats_of))
 
@@ -758,14 +893,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
         if not chat_data:
             return None
 
-        return Chat(
-            jid=chat_data[0],
-            name=chat_data[1],
-            last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
-            last_message=chat_data[3],
-            last_sender=chat_data[4],
-            last_is_from_me=chat_data[5]
-        )
+        return _chat_da_linha(chat_data)
 
     except sqlite3.Error as e:
         _log(f"Database error: {e}")
@@ -774,107 +902,91 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
         if 'conn' in locals():
             conn.close()
 
-def send_message(recipient: str, message: str) -> Tuple[bool, str]:
+
+def _enviar_pela_ponte(payload: dict) -> Tuple[bool, str]:
+    """POST /send na ponte e a resposta como (sucesso, mensagem)."""
+    response = None
     try:
-        # Validate input
-        if not recipient:
-            return False, "Recipient must be provided"
-
-        url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {
-            "recipient": recipient,
-            "message": message,
-        }
-
-        response = requests.post(url, json=payload)
-
-        # Check if the request was successful
+        tempo = TEMPO_PONTE_ARQUIVO if payload.get("media_path") else TEMPO_PONTE
+        response = _post_ponte("/send", payload, tempo)
         if response.status_code == 200:
             result = response.json()
             return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
-
+        return False, f"Error: HTTP {response.status_code} - {response.text}"
+    except requests.ConnectTimeout:
+        return False, ERRO_SEM_CONEXAO    # nem chegou a conectar: nada saiu
+    except requests.Timeout:
+        return False, ERRO_INCERTO        # conectou e não respondeu: pode ter saído
+    except _ERROS_DE_JSON:
+        return False, f"Error parsing response: {response.text if response is not None else ''}"
     except requests.RequestException as e:
         return False, f"Request error: {str(e)}"
-    except json.JSONDecodeError:
-        return False, f"Error parsing response: {response.text}"
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
 
-def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
-    try:
-        # Validate input
-        if not recipient:
-            return False, "Recipient must be provided"
 
-        if not media_path:
-            return False, "Media path must be provided"
+def send_message(recipient: str, message: str, reply_to_message_id: Optional[str] = None) -> Tuple[bool, str]:
+    """Texto; com reply_to_message_id a ponte manda como resposta citando aquela mensagem."""
+    if not recipient:
+        return False, "Recipient must be provided"
+    payload = {
+        "recipient": recipient,
+        "message": message,
+    }
+    if reply_to_message_id:
+        payload["reply_to_message_id"] = str(reply_to_message_id)
+    return _enviar_pela_ponte(payload)
 
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
 
-        url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {
-            "recipient": recipient,
-            "media_path": media_path
-        }
+def send_file(recipient: str, media_path: str, caption: Optional[str] = None) -> Tuple[bool, str]:
+    """Arquivo; a legenda vai no campo "message" do /api/send (a ponte usa como legenda da mídia)."""
+    if not recipient:
+        return False, "Recipient must be provided"
 
-        response = requests.post(url, json=payload)
+    if not media_path:
+        return False, "Media path must be provided"
 
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
+    if not os.path.isfile(media_path):
+        return False, f"Media file not found: {media_path}"
 
-    except requests.RequestException as e:
-        return False, f"Request error: {str(e)}"
-    except json.JSONDecodeError:
-        return False, f"Error parsing response: {response.text}"
-    except Exception as e:
-        return False, f"Unexpected error: {str(e)}"
+    payload = {
+        "recipient": recipient,
+        "media_path": media_path
+    }
+    if caption:
+        payload["message"] = caption
+    return _enviar_pela_ponte(payload)
+
 
 def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
+    if not recipient:
+        return False, "Recipient must be provided"
+
+    if not media_path:
+        return False, "Media path must be provided"
+
+    if not os.path.isfile(media_path):
+        return False, f"Media file not found: {media_path}"
+
+    temporario = None   # o .ogg que este código criou: só ele é apagado, nunca o arquivo do usuário
+    if not media_path.endswith(".ogg"):
+        try:
+            temporario = audio.convert_to_opus_ogg_temp(media_path)
+        except Exception as e:
+            return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
+        media_path = temporario
+
     try:
-        # Validate input
-        if not recipient:
-            return False, "Recipient must be provided"
-
-        if not media_path:
-            return False, "Media path must be provided"
-
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
-
-        if not media_path.endswith(".ogg"):
-            try:
-                media_path = audio.convert_to_opus_ogg_temp(media_path)
-            except Exception as e:
-                return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
-
-        url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {
+        return _enviar_pela_ponte({
             "recipient": recipient,
             "media_path": media_path
-        }
-
-        response = requests.post(url, json=payload)
-
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
-
-    except requests.RequestException as e:
-        return False, f"Request error: {str(e)}"
-    except json.JSONDecodeError:
-        return False, f"Error parsing response: {response.text}"
-    except Exception as e:
-        return False, f"Unexpected error: {str(e)}"
+        })
+    finally:
+        if temporario:
+            try:
+                os.unlink(temporario)
+            except OSError as e:   # ainda aberto (ex.: ponte lendo depois do tempo esgotado): fica na pasta temporária
+                _log(f"Não deu para apagar o áudio temporário: {e}")
 
 def download_media(message_id: str, chat_jid: str) -> Optional[str]:
     """Download media from a message and return the local file path.
@@ -886,14 +998,14 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
     Returns:
         The local file path if download was successful, None otherwise
     """
+    response = None
     try:
-        url = f"{WHATSAPP_API_BASE_URL}/download"
         payload = {
             "message_id": message_id,
             "chat_jid": chat_jid
         }
 
-        response = requests.post(url, json=payload)
+        response = _post_ponte("/download", payload)
 
         if response.status_code == 200:
             result = response.json()
@@ -908,11 +1020,11 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
             _log(f"Error: HTTP {response.status_code} - {response.text}")
             return None
 
+    except _ERROS_DE_JSON:
+        _log(f"Error parsing response: {response.text if response is not None else ''}")
+        return None
     except requests.RequestException as e:
         _log(f"Request error: {str(e)}")
-        return None
-    except json.JSONDecodeError:
-        _log(f"Error parsing response: {response.text}")
         return None
     except Exception as e:
         _log(f"Unexpected error: {str(e)}")

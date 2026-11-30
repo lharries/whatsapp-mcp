@@ -383,58 +383,94 @@ def conversas(q: str):
     return lista[:400]
 
 
-def mensagem_json(r, grupo: bool):
-    mid, chat, sender, conteudo, quando, de_mim, midia, arquivo, seq = r
+def mensagem_json(r, grupo: bool, reacoes=None):
+    mid, chat, sender, conteudo, quando, de_mim, midia, arquivo, seq, editada, apagada = r
     return {
         "id": mid, "seq": seq, "chat": chat, "texto": conteudo or "", "quando": quando, "deMim": bool(de_mim),
         "midia": midia or None, "arquivo": arquivo or None,
+        # Só a ponte nova grava edição, apagada e reação; na antiga ficam False e [].
+        "editada": bool(editada), "apagada": bool(apagada), "reacoes": reacoes or [],
         **(SEM_AUTOR if de_mim or not grupo else autor_de(sender)),
     }
 
 
-# seq = rowid: cresce na ordem em que a ponte gravou, mesmo se o horário da mensagem for antigo.
-COLUNAS = "id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, rowid AS seq"
+def colunas(esq) -> str:
+    """seq = rowid: cresce na ordem em que a ponte gravou, mesmo se o horário da mensagem for antigo.
+    edited_at/deleted_at só existem na ponte nova: na antiga vão NULL."""
+    editada = "edited_at" if esq.editada else "NULL"
+    apagada = "deleted_at" if esq.apagada else "NULL"
+    return ("id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, rowid AS seq, "
+            f"{editada} AS editada, {apagada} AS apagada")
+
+
+def reacoes_de(c, esq, linhas) -> dict:
+    """{(id, chat): [{"emoji", "autor"}]} das mensagens das linhas, pela tabela reactions (só a ponte nova)."""
+    if not esq.reacoes or not linhas:
+        return {}
+    ids = sorted({r[0] for r in linhas})
+    chats_das = {}
+    for r in linhas:
+        chats_das.setdefault(r[0], set()).add(r[1])
+    saida = {}
+    for i in range(0, len(ids), 500):   # abaixo do limite de parâmetros do SQLite antigo (999)
+        lote = ids[i:i + 500]
+        marcas = ",".join("?" * len(lote))
+        for mid, chat, quem, emoji in c.execute(
+            f"SELECT message_id, chat_jid, sender, emoji FROM reactions WHERE message_id IN ({marcas}) "
+            "ORDER BY timestamp, sender", lote,
+        ):
+            if not emoji:
+                continue
+            # A mesma pessoa pode estar gravada por telefone e por LID: casa pela conversa (chave_de).
+            for alvo in chats_das.get(mid, ()):
+                if chat == alvo or chave_de(chat or "") == chave_de(alvo):
+                    saida.setdefault((mid, alvo), []).append({"emoji": emoji, "autor": autor_de(quem or "")["autor"]})
+    return saida
 
 
 def mensagens(chave: str, antes: str = "", antes_id: str = "", desde=None, limite: int = 60):
     jids = jids_da_chave(chave)
     marcas = ",".join("?" * len(jids))
     params = list(jids)
-    base = f"SELECT {COLUNAS} FROM messages WHERE chat_jid IN ({marcas})"
-    if desde is not None:
-        # As primeiras gravadas depois de "desde" (nenhuma pula), devolvidas na ordem do horário.
-        sql = f"SELECT * FROM ({base} AND rowid > ? ORDER BY rowid LIMIT ?) ORDER BY timestamp, id"
-        params += [desde, limite]
-    else:
-        filtro = ""
-        if antes and antes_id:
-            filtro = " AND (timestamp < ? OR (timestamp = ? AND id < ?))"
-            params += [antes, antes, antes_id]
-        elif antes:
-            filtro = " AND timestamp < ?"
-            params += [antes]
-        sql = f"{base}{filtro} ORDER BY timestamp DESC, id DESC LIMIT ?"
-        params += [limite]
     with banco() as c:
+        esq = wa.esquema_do_banco(c)
+        base = f"SELECT {colunas(esq)} FROM messages WHERE chat_jid IN ({marcas})"
+        if desde is not None:
+            # As primeiras gravadas depois de "desde" (nenhuma pula), devolvidas na ordem do horário.
+            sql = f"SELECT * FROM ({base} AND rowid > ? ORDER BY rowid LIMIT ?) ORDER BY timestamp, id"
+            params += [desde, limite]
+        else:
+            filtro = ""
+            if antes and antes_id:
+                filtro = " AND (timestamp < ? OR (timestamp = ? AND id < ?))"
+                params += [antes, antes, antes_id]
+            elif antes:
+                filtro = " AND timestamp < ?"
+                params += [antes]
+            sql = f"{base}{filtro} ORDER BY timestamp DESC, id DESC LIMIT ?"
+            params += [limite]
         linhas = c.execute(sql, params).fetchall()
+        reacoes = reacoes_de(c, esq, linhas)
     if desde is None:
         linhas.reverse()
     grupo = eh_grupo(chave)
-    return [mensagem_json(r, grupo) for r in linhas]
+    return [mensagem_json(r, grupo, reacoes.get((r[0], r[1]))) for r in linhas]
 
 
 def busca(q: str):
     with banco() as c:
+        esq = wa.esquema_do_banco(c)
         linhas = c.execute(
-            f"SELECT {COLUNAS} FROM messages WHERE content LIKE ? "
+            f"SELECT {colunas(esq)} FROM messages WHERE content LIKE ? "
             "AND chat_jid NOT LIKE '%@broadcast' AND chat_jid NOT LIKE '%@newsletter' AND chat_jid NOT LIKE '%@bot' "
             "ORDER BY timestamp DESC LIMIT 80",
             [f"%{q}%"],
         ).fetchall()
         nomes = dict(c.execute("SELECT jid, name FROM chats").fetchall())
+        reacoes = reacoes_de(c, esq, linhas)
     saida = []
     for r in linhas:
-        m = mensagem_json(r, eh_grupo(r[1]))
+        m = mensagem_json(r, eh_grupo(r[1]), reacoes.get((r[0], r[1])))
         m["chave"] = chave_de(r[1])
         m["conversa"], m["conversaSalva"] = nome_da_conversa(r[1], nomes.get(r[1]))
         saida.append(m)
@@ -457,10 +493,24 @@ def destino_da_chave(chave: str) -> str:
 
 
 def chamar_ponte(caminho: str, corpo: dict, tempo: float = TEMPO_ENVIO):
-    """(status HTTP, corpo). Sem resposta: PONTE_DESLIGADA (recusou) ou PONTE_INCERTA (pode ter feito)."""
+    """(status HTTP, corpo). Sem resposta: PONTE_DESLIGADA (recusou) ou PONTE_INCERTA (pode ter feito).
+
+    Leva o token da ponte (store/api_token; a ponte antiga não tem, e vai sem). Em 401 relê o
+    token, que a ponte pode ter gerado de novo, e tenta mais uma vez: no 401 nada foi feito.
+    """
+    token = wa.token_da_ponte()
+    status, resposta = _chamar_ponte_uma_vez(caminho, corpo, tempo, token)
+    if status == 401:
+        novo = wa.token_da_ponte(reler=True)
+        if novo != token:
+            status, resposta = _chamar_ponte_uma_vez(caminho, corpo, tempo, novo)
+    return status, resposta
+
+
+def _chamar_ponte_uma_vez(caminho: str, corpo: dict, tempo: float, token):
     req = urllib.request.Request(
         PONTE + caminho, data=json.dumps(corpo).encode("utf-8"),
-        headers={"Content-Type": "application/json"}, method="POST",
+        headers={"Content-Type": "application/json", **wa.cabecalho_da_ponte(token)}, method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=tempo) as resp:

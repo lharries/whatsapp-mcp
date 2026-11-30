@@ -119,6 +119,10 @@ mark { background: var(--mark); color: inherit; border-radius: 2px; }
 .semtexto { color: var(--suave); font-style: italic; }
 .rodape { float: right; margin: 6px 0 0 10px; font-size: 11px; color: var(--suave); line-height: 1; }
 .rodape::after { content: ""; display: block; clear: both; }
+.marca-msg { margin-right: 5px; font-style: italic; }
+.bolha.apagada .texto { color: var(--suave); }
+.reacoes { clear: both; display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0 2px; }
+.reacao { font-size: 12px; padding: 1px 7px; border-radius: 999px; background: var(--painel2); border: 1px solid var(--borda); }
 .midia { margin: 2px 0 4px; }
 .midia img { display: block; max-width: min(300px, 100%); max-height: 300px; border-radius: 6px; cursor: zoom-in; }
 .midia video { display: block; max-width: min(320px, 100%); max-height: 320px; border-radius: 6px; }
@@ -854,10 +858,20 @@ function criarLinha(m) {
   const d = parseQuando(m.quando);
   const bolha = h('div', { class: 'bolha' });
   if (m.midia) bolha.append(blocoDeMidia(m));
-  const rodape = h('span', { class: 'rodape', text: d ? hhmm(d) : '' });
+  /* "editada"/"apagada" só vêm da ponte nova (na antiga são sempre false). Apagada mantém o texto, marcada. */
+  const marcas = [];
+  if (m.apagada === true) marcas.push(h('span', { class: 'marca-msg', text: 'apagada' }));
+  if (m.editada === true) marcas.push(h('span', { class: 'marca-msg', text: 'editada' }));
+  const rodape = h('span', { class: 'rodape' }, ...marcas, d ? hhmm(d) : '');
+  if (m.apagada === true) bolha.classList.add('apagada');
   if (str(m.texto)) bolha.append(h('div', { class: 'texto' }, linkificar(m.texto), rodape));
   else if (!m.midia) bolha.append(h('div', { class: 'texto' }, h('span', { class: 'semtexto', text: '(mensagem sem texto)' }), rodape));
   else bolha.append(h('div', null, rodape));
+  const reacoes = Array.isArray(m.reacoes) ? m.reacoes.filter((r) => r && str(r.emoji)) : [];
+  if (reacoes.length) {
+    bolha.append(h('div', { class: 'reacoes', 'aria-label': 'Reações' },
+      ...reacoes.map((r) => h('span', { class: 'reacao', text: `${str(r.emoji)} ${str(r.autor)}`.trim() }))));
+  }
   const linha = h('div', { class: 'msg' + (m.deMim ? ' mim' : '') }, bolha);
   linha.dataset.dia = diaChave(d);
   linha._bolha = bolha;

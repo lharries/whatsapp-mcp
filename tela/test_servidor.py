@@ -64,6 +64,8 @@ class PonteFalsa(BaseHTTPRequestHandler):
     ao_baixar = None       # chamado no /download, antes de responder (simula o arquivo baixado)
     atraso = 0             # segundos antes de responder (simula a ponte travada)
     cortar = 0             # quantas próximas chamadas cortar com RST, sem responder
+    token = None           # com valor, exige "Authorization: Bearer <token>" (como a ponte nova)
+    autorizacoes = []      # o cabeçalho Authorization de cada chamada (None = sem)
 
     def log_message(self, *args):
         pass
@@ -73,6 +75,15 @@ class PonteFalsa(BaseHTTPRequestHandler):
         corpo = json.loads(self.rfile.read(tamanho) or b"{}")
         caminho = self.path[len("/api"):] if self.path.startswith("/api") else self.path
         PonteFalsa.chamadas.append((caminho, corpo))
+        PonteFalsa.autorizacoes.append(self.headers.get("Authorization"))
+        if PonteFalsa.token is not None and self.headers.get("Authorization") != f"Bearer {PonteFalsa.token}":
+            dado = b"token ausente ou errado"
+            self.send_response(401)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(dado)))
+            self.end_headers()
+            self.wfile.write(dado)
+            return
         if PonteFalsa.cortar:
             PonteFalsa.cortar -= 1
             # SO_LINGER 0: fecha com RST, como o Windows fazia com a ponte de antes
@@ -188,6 +199,8 @@ class Base(unittest.TestCase):
             (servidor, "ponte_ligada"): servidor.ponte_ligada,
             (wa, "CONTACTS_DB_PATH"): wa.CONTACTS_DB_PATH,
             (wa, "MESSAGES_DB_PATH"): wa.MESSAGES_DB_PATH,
+            (wa, "API_TOKEN_PATH"): wa.API_TOKEN_PATH,
+            (wa, "WHATSAPP_API_BASE_URL"): wa.WHATSAPP_API_BASE_URL,
         }
         servidor.STORE = self.store
         servidor.MENSAGENS_DB = os.path.join(self.store, "messages.db")
@@ -196,12 +209,21 @@ class Base(unittest.TestCase):
         servidor.ponte_ligada = lambda: True
         wa.CONTACTS_DB_PATH = os.path.join(self.store, "whatsapp.db")
         wa.MESSAGES_DB_PATH = servidor.MENSAGENS_DB
+        wa.API_TOKEN_PATH = os.path.join(self.store, "api_token")   # não existe: ponte antiga
+        wa.WHATSAPP_API_BASE_URL = self.ponte_url
         wa._agenda_cache.update(at=0.0, agenda=None)
+        wa._token.update(lido=False, valor=None)
+        # O token de verdade, se estiver no ambiente, não entra nos testes.
+        ambiente = mock.patch.dict(os.environ)
+        ambiente.start()
+        self.addCleanup(ambiente.stop)
+        os.environ.pop("WHATSAPP_BRIDGE_TOKEN", None)
 
         def restaurar():
             for (mod, nome), valor in guardados.items():
                 setattr(mod, nome, valor)
             wa._agenda_cache.update(at=0.0, agenda=None)
+            wa._token.update(lido=False, valor=None)
         self.addCleanup(restaurar)
 
         PonteFalsa.chamadas = []
@@ -209,9 +231,12 @@ class Base(unittest.TestCase):
         PonteFalsa.ao_baixar = None
         PonteFalsa.atraso = 0
         PonteFalsa.cortar = 0
+        PonteFalsa.token = None
+        PonteFalsa.autorizacoes = []
 
         # Trava: nada deste teste aponta para a pasta real da ponte.
-        for caminho in (servidor.MENSAGENS_DB, wa.CONTACTS_DB_PATH, servidor.STORE):
+        for caminho in (servidor.MENSAGENS_DB, wa.CONTACTS_DB_PATH, servidor.STORE, wa.API_TOKEN_PATH,
+                        wa.MESSAGES_DB_PATH):
             self.assertTrue(caminho.startswith(raiz), caminho)
 
     def escrever_conf(self, modo: str):

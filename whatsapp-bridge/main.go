@@ -34,6 +34,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waMmsRetry"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -65,9 +66,13 @@ func NewMessageStore() (*MessageStore, error) {
 	if err := os.MkdirAll("store", 0755); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
+	return abrirMessageStore("store/messages.db")
+}
 
+// abrirMessageStore abre (ou cria) o banco de mensagens no caminho dado; os testes usam um temporário.
+func abrirMessageStore(caminho string) (*MessageStore, error) {
 	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
+	db, err := sql.Open("sqlite3", "file:"+caminho+"?_foreign_keys=on&_busy_timeout=5000&_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
@@ -105,6 +110,12 @@ func NewMessageStore() (*MessageStore, error) {
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to create tables: %v", err)
+	}
+
+	// Colunas e tabela novas (edição, apagada, reações): só acrescenta o que falta
+	if err := migrarEsquema(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to migrate tables: %v", err)
 	}
 
 	// WAL: a leitura da tela e do MCP (outros processos) não trava a gravação, nem o contrário.
@@ -149,11 +160,14 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 	// tela lê por rowid), e nome do arquivo e dados da mídia já gravados ficam: o arquivo baixado
 	// é "<prefixo>_<filename>", e trocar o nome o perdia. O endereço novo da mídia é gravado à
 	// parte, pelo StoreMediaInfo (UPDATE direto), que continua podendo trocá-lo.
+	// Remetente igual ao próprio grupo é o erro do histórico antigo (autor sem participant): o
+	// grupo nunca escreve, então qualquer remetente de verdade pode corrigir essa linha.
 	const upsert = `INSERT INTO messages
 		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id, chat_jid) DO UPDATE SET
-			sender = CASE WHEN COALESCE(messages.sender, '') = '' OR messages.sender LIKE '%@lid' THEN excluded.sender ELSE messages.sender END,
+			sender = CASE WHEN COALESCE(messages.sender, '') = '' OR messages.sender LIKE '%@lid' OR ` + remetenteEhOGrupo + `
+				THEN excluded.sender ELSE messages.sender END,
 			content = COALESCE(NULLIF(excluded.content, ''), messages.content),
 			timestamp = excluded.timestamp,
 			is_from_me = excluded.is_from_me,
@@ -165,6 +179,7 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 			file_enc_sha256 = CASE WHEN length(messages.file_enc_sha256) > 0 THEN messages.file_enc_sha256 ELSE excluded.file_enc_sha256 END,
 			file_length = CASE WHEN COALESCE(messages.file_length, 0) > 0 THEN messages.file_length ELSE excluded.file_length END
 		WHERE messages.sender = excluded.sender OR messages.sender = '' OR messages.sender IS NULL
+			OR ` + remetenteEhOGrupo + `
 			OR (? <> '' AND messages.sender = ?)`
 	gravar := func(alt string) (int64, error) {
 		res, err := store.db.Exec(upsert,
@@ -192,6 +207,11 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 	fmt.Printf("Mensagem %s ignorada: o id já existe em %s com outro remetente\n", limpo(id), limpo(chatJID))
 	return nil
 }
+
+// remetenteEhOGrupo (SQL): a linha gravada tem como remetente o próprio grupo, "<id>" (como o
+// remetenteGravado grava) ou "<id>@g.us".
+const remetenteEhOGrupo = `(messages.chat_jid LIKE '%@g.us' AND (messages.sender = messages.chat_jid
+	OR messages.sender = substr(messages.chat_jid, 1, length(messages.chat_jid) - 5)))`
 
 // remetenteNaOutraForma devolve o remetente gravado na outra forma: telefone -> "<lid>@lid" e
 // "<lid>@lid" -> telefone, pelo mapa de LIDs do whatsmeow (em cache). "" se não conhece.
@@ -268,6 +288,8 @@ func extractTextContent(msg *waProto.Message) string {
 	if msg == nil {
 		return ""
 	}
+	// Histórico e envio podem trazer a mensagem embrulhada (temporária, visualização única...)
+	msg = desembrulhar(msg)
 
 	// Try to get text content
 	if text := msg.GetConversation(); text != "" {
@@ -282,7 +304,8 @@ func extractTextContent(msg *waProto.Message) string {
 		return doc.GetCaption()
 	}
 
-	return ""
+	// Enquete, localização, contato e figurinha viram uma linha de texto
+	return textoEspecial(msg)
 }
 
 // resolvePN troca um LID (@lid, o endereço oculto que o WhatsApp usa em grupos)
@@ -355,7 +378,7 @@ func modoDeEnvio() string {
 	if err != nil {
 		return "nenhum"
 	}
-	for _, linha := range strings.Split(string(conteudo), "\n") {
+	for _, linha := range strings.Split(strings.TrimPrefix(string(conteudo), "\ufeff"), "\n") { // sem o BOM
 		linha = strings.ToLower(strings.TrimSpace(linha))
 		if linha == "" || strings.HasPrefix(linha, "#") {
 			continue
@@ -440,14 +463,18 @@ type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
 	Message   string `json:"message"`
 	MediaPath string `json:"media_path,omitempty"`
+	// Opcional: id da mensagem a citar (responder citando), no texto e na legenda da mídia
+	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
 }
 
 // Function to send a WhatsApp message
 // O 3º retorno (incerto) só é true para erro do próprio SendMessage: a mensagem pode ter saído.
 // Erro antes disso (sem conexão, JID, número, arquivo, upload) é falha certa.
-func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string) (bool, string, bool) {
+// O 4º é o status HTTP da falha: 0 = 500 (padrão); 400 citada não achada; 403 fora de destinos.conf.
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, replyTo string) (bool, string, bool, int) {
+	falhar := func(m string) (bool, string, bool, int) { return false, m, false, 0 }
 	if !client.IsConnected() {
-		return false, "Not connected to WhatsApp", false
+		return falhar("Not connected to WhatsApp")
 	}
 
 	// Create JID for recipient
@@ -461,7 +488,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		// Parse the JID string
 		recipientJID, err = types.ParseJID(recipient)
 		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err), false
+			return falhar(fmt.Sprintf("Error parsing JID: %v", err))
 		}
 	} else {
 		// Pergunta ao WhatsApp o JID canônico: celular brasileiro existe com e sem o 9,
@@ -469,12 +496,40 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		phone := strings.TrimPrefix(recipient, "+")
 		resp, err := client.IsOnWhatsApp(context.Background(), []string{"+" + phone})
 		if err != nil {
-			return false, fmt.Sprintf("Error checking number: %v", err), false
+			return falhar(fmt.Sprintf("Error checking number: %v", err))
 		}
 		if len(resp) == 0 || !resp[0].IsIn {
-			return false, fmt.Sprintf("%s não tem WhatsApp", recipient), false
+			return falhar(fmt.Sprintf("%s não tem WhatsApp", recipient))
 		}
 		recipientJID = resp[0].JID
+	}
+
+	// destinos.conf (opcional): com entradas, só quem está nela recebe. Lido a cada envio.
+	if err := conferirDestino(client, recipient, recipientJID); err != nil {
+		fmt.Printf("Envio recusado: %v\n", err)
+		return false, err.Error(), false, http.StatusForbidden
+	}
+
+	// Responder citando: acha a citada antes de subir qualquer arquivo
+	var citacao *waProto.ContextInfo
+	if replyTo != "" {
+		chat := recipientJID.ToNonAD()
+		chats := []string{chat.String()}
+		if alt := outraFormaDoChat(client, chat); !alt.IsEmpty() {
+			chats = append(chats, alt.String())
+		}
+		c, err := messageStore.acharCitada(replyTo, chats)
+		if err != nil {
+			if errors.Is(err, errCitadaNaoEncontrada) {
+				return false, err.Error(), false, http.StatusBadRequest
+			}
+			return falhar(fmt.Sprintf("Error reading quoted message: %v", err))
+		}
+		eu := types.EmptyJID
+		if client.Store.ID != nil {
+			eu = *client.Store.ID
+		}
+		citacao = contextoDaCitacao(c, eu)
 	}
 
 	msg := &waProto.Message{}
@@ -484,7 +539,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		// Read media file
 		mediaData, err := os.ReadFile(mediaPath)
 		if err != nil {
-			return false, fmt.Sprintf("Error reading media file: %v", err), false
+			return falhar(fmt.Sprintf("Error reading media file: %v", err))
 		}
 
 		// Determine media type and mime type based on file extension
@@ -533,10 +588,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		// Upload media to WhatsApp servers
 		resp, err := client.Upload(context.Background(), mediaData, mediaType)
 		if err != nil {
-			return false, fmt.Sprintf("Error uploading media: %v", err), false
+			return falhar(fmt.Sprintf("Error uploading media: %v", err))
 		}
 
-		fmt.Println("Media uploaded", resp)
+		// Sem o resp no log: ele traz a chave da mídia (quem tem, abre o arquivo)
 
 		// Create the appropriate message type based on media type
 		switch mediaType {
@@ -552,6 +607,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 				FileLength:    &resp.FileLength,
 			}
 		case whatsmeow.MediaAudio:
+			// AudioMessage não tem legenda: o texto sumiria e o envio diria "ok".
+			if message != "" {
+				return falhar("Áudio não leva legenda: mande o texto numa mensagem à parte.")
+			}
 			// Handle ogg audio files
 			var seconds uint32 = 30 // Default fallback
 			var waveform []byte = nil
@@ -563,7 +622,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 					seconds = analyzedSeconds
 					waveform = analyzedWaveform
 				} else {
-					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err), false
+					return falhar(fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err))
 				}
 			} else {
 				fmt.Printf("Not an Ogg Opus file: %s\n", mimeType)
@@ -612,13 +671,14 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	} else {
 		msg.Conversation = proto.String(message)
 	}
+	citarEm(msg, citacao)
 
 	// Send message
 	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
 		// Incerto: o quadro pode ter sido escrito e só a confirmação se perdeu (queda, timeout)
-		return false, fmt.Sprintf("Error sending message: %v", err), true
+		return false, fmt.Sprintf("Error sending message: %v", err), true, 0
 	}
 
 	// O WhatsApp não devolve à bridge o que ela mesma enviou: sem gravar aqui, o
@@ -634,7 +694,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		fmt.Printf("Failed to store sent message: %v\n", err)
 	}
 
-	return true, fmt.Sprintf("Message sent to %s", recipient), false
+	return true, fmt.Sprintf("Message sent to %s", recipient), false, 0
 }
 
 // Extract media info from a message
@@ -644,6 +704,7 @@ func extractMediaInfo(msg *waProto.Message, quando time.Time) (mediaType string,
 	if msg == nil {
 		return "", "", "", nil, nil, nil, 0
 	}
+	msg = desembrulhar(msg)
 	if quando.IsZero() {
 		quando = time.Now()
 	}
@@ -700,13 +761,16 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	chatJID := chat.String()
 	sender := remetenteGravado(resolvePN(client, msg.Info.Sender, msg.Info.SenderAlt))
 
-	// Get appropriate chat name (pass nil for conversation since we don't have one for regular messages)
-	name := GetChatName(client, messageStore, chat, chatJID, nil, pushName, logger)
-
-	// Update chat in database with the message timestamp (keeps last message time updated)
-	err := messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
-	if err != nil {
-		logger.Warnf("Failed to store chat: %v", err)
+	// Reação, edição, apagada e voto mexem em outra mensagem (ou em nada): não criam linha e a
+	// conversa não sobe na lista por causa deles. No log, só o tipo.
+	if e, ok := especialDoEvento(client, msg); ok {
+		oque, err := messageStore.aplicarEspecial(e, chatJID, sender, msg.Info.IsFromMe, msg.Info.Timestamp)
+		if err != nil {
+			logger.Warnf("Failed to store %s: %v", e.tipo, err)
+		} else if e.tipo != "ignorar" {
+			fmt.Printf("[%s] %s: %s\n", msg.Info.Timestamp.Format("2006-01-02 15:04:05"), limpo(chatJID), oque)
+		}
+		return
 	}
 
 	// Extract text content
@@ -715,9 +779,19 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Extract media info
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message, msg.Info.Timestamp)
 
-	// Skip if there's no content and no media
+	// Sem texto nem mídia (aviso de protocolo, tipo desconhecido): sai antes do StoreChat, para a
+	// conversa não subir na lista sem mensagem nova
 	if content == "" && mediaType == "" {
 		return
+	}
+
+	// Get appropriate chat name (pass nil for conversation since we don't have one for regular messages)
+	name := GetChatName(client, messageStore, chat, chatJID, nil, pushName, logger)
+
+	// Update chat in database with the message timestamp (keeps last message time updated)
+	err := messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
+	if err != nil {
+		logger.Warnf("Failed to store chat: %v", err)
 	}
 
 	// Store message in database
@@ -1319,10 +1393,14 @@ func extractDirectPathFromURL(url string) string {
 	return "/" + pathPart
 }
 
+// limiteDoCorpo: os pedidos são JSON pequenos (texto, caminho, ids); o arquivo vai pelo caminho.
+const limiteDoCorpo = 64 << 10
+
 // soChamadaLocal barra navegador (CSRF e DNS rebinding): Host exato, sem Origin e corpo JSON
 // (JSON obriga o navegador a pedir licença antes, e a ponte nunca dá). Os chamadores de verdade
 // (requests do MCP e urllib da tela) mandam JSON e nenhum Origin.
-func soChamadaLocal(port int, h http.HandlerFunc) http.HandlerFunc {
+// Depois exige o token (Authorization: Bearer), que barra outro programa do PC sem o arquivo.
+func soChamadaLocal(port int, token string, h http.HandlerFunc) http.HandlerFunc {
 	hostIP := fmt.Sprintf("127.0.0.1:%d", port)
 	hostNome := fmt.Sprintf("localhost:%d", port)
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -1335,21 +1413,33 @@ func soChamadaLocal(port int, h http.HandlerFunc) http.HandlerFunc {
 		// Lê o corpo inteiro antes de responder. Com "Connection: close" (o urllib manda) o Go
 		// não lê o que sobrou, e o Windows fecha a conexão com RST: quem chamou recebia "conexão
 		// cortada" em ~2% das vezes, e a tela dizia "ponte desligada" ou "envio não confirmado".
-		corpo, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		// O 401 também sai depois de ler o corpo: o cliente relê o token e tenta de novo, e
+		// precisa receber o 401, não a conexão cortada.
+		corpo, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limiteDoCorpo))
 		if err != nil {
-			http.Error(w, "Request body too large or unreadable", http.StatusBadRequest)
+			var grande *http.MaxBytesError
+			if errors.As(err, &grande) {
+				http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "Request body unreadable", http.StatusBadRequest)
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(corpo))
+		if !tokenConfere(r, token) {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
 		h(w, r)
 	}
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
 // A porta já vem aberta pelo main (antes de conectar); erro do Serve vai para avisarFatal.
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, listener net.Listener, port int, avisarFatal func(string)) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, listener net.Listener, port int, token string, avisarFatal func(string)) {
+	mux := http.NewServeMux()
 	// Handler for sending messages
-	http.HandleFunc("/api/send", soChamadaLocal(port, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/send", soChamadaLocal(port, token, func(w http.ResponseWriter, r *http.Request) {
 		modo := modoDeEnvio()
 		if modo == "nenhum" {
 			http.Error(w, "Envio desligado (somente leitura). Libere em envio.conf.", http.StatusForbidden)
@@ -1406,14 +1496,17 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, liste
 		fmt.Printf("Pedido de envio: texto de %d caracteres, arquivo: %s\n", utf8.RuneCountInString(req.Message), limpo(req.MediaPath))
 
 		// Send the message
-		success, message, incerto := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath)
+		success, message, incerto, status := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath, req.ReplyToMessageID)
 		fmt.Println("Message sent", success, limpo(message))
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
 		// Set appropriate status code
 		if !success {
-			w.WriteHeader(http.StatusInternalServerError)
+			if status == 0 {
+				status = http.StatusInternalServerError
+			}
+			w.WriteHeader(status)
 		}
 
 		// Send response
@@ -1426,12 +1519,12 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, liste
 
 	// Handler for downloading media
 	// Estado da ligação com o WhatsApp, para a tela dizer "ponte sem conexão" em vez de "ligada"
-	http.HandleFunc("/api/status", soChamadaLocal(port, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/status", soChamadaLocal(port, token, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]bool{"conectado": client.IsConnected() && client.IsLoggedIn()})
 	}))
 
-	http.HandleFunc("/api/download", soChamadaLocal(port, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/download", soChamadaLocal(port, token, func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -1484,8 +1577,18 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, liste
 	fmt.Printf("Starting REST API server on %s...\n", listener.Addr())
 
 	// Serve só volta com erro: sem a porta a ponte não serve para nada, então sai
+	// Tempos: cabeçalho e corpo (até 64 KiB) chegam logo; a resposta pode demorar o envio de um
+	// arquivo grande ou o download com reenvio pelo celular (a tela espera 90 s), daí 10 min.
+	servidor := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      10 * time.Minute,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
 	go func() {
-		err := http.Serve(listener, nil)
+		err := servidor.Serve(listener)
 		avisarFatal(fmt.Sprintf("Servidor REST parou: %v", err))
 	}()
 }
@@ -1564,7 +1667,14 @@ func main() {
 
 	// REST atende já, antes de conectar: sem internet a porta responde "sem conexão"
 	// (o envio confere IsConnected) em vez de ficar aberta e muda.
-	startRESTServer(client, messageStore, listener, portaREST, avisarFatal)
+	// Token da API: env, store/api_token ou gerado agora. Só a origem vai para o log.
+	token, origemDoToken, err := tokenDaAPI(os.Getenv("WHATSAPP_BRIDGE_TOKEN"), caminhoDoToken)
+	if err != nil {
+		logger.Errorf("Failed to load API token: %v", err)
+		return
+	}
+	fmt.Printf("Token da API: %s\n", origemDoToken)
+	startRESTServer(client, messageStore, listener, portaREST, token, avisarFatal)
 	sairComErro := func(motivo string) {
 		logger.Errorf("%s", motivo)
 		client.Disconnect()
@@ -1635,6 +1745,12 @@ func main() {
 	// Connect to WhatsApp
 	if client.Store.ID == nil {
 		// No ID stored, this is a new client, need to pair with phone
+		// WA_PAIR_PHONE (só dígitos, com o país): código de 8 caracteres em vez do QR
+		telefone, err := telefoneParaParear(os.Getenv("WA_PAIR_PHONE"))
+		if err != nil {
+			logger.Errorf("%v", err)
+			return
+		}
 		qrChan, _ := client.GetQRChannel(context.Background())
 		err = client.Connect()
 		if err != nil {
@@ -1644,6 +1760,7 @@ func main() {
 
 		// Print QR code for pairing with phone
 		// (Ctrl+C também vale aqui, sem esperar o QR expirar)
+		pediuCodigo := false
 	qrLoop:
 		for {
 			select {
@@ -1657,7 +1774,23 @@ func main() {
 				if !ok {
 					break qrLoop
 				}
-				if evt.Event == "code" {
+				if evt.Event == "code" && telefone != "" {
+					// O canal do QR segue mandando códigos novos; o de telefone é pedido uma vez só.
+					// Vai só para a saída, como o QR: a ponte não grava em arquivo. Mas o
+					// iniciar-oculto.cmd manda a saída para o whatsapp.log: pareie pelo
+					// iniciar-whatsapp.cmd. Vale enquanto o QR valeria (~2 a 3 min).
+					if !pediuCodigo {
+						pediuCodigo = true
+						codigo, err := client.PairPhone(context.Background(), telefone, true, whatsmeow.PairClientChrome, "Chrome (Windows)")
+						if err != nil {
+							logger.Errorf("Failed to request pairing code: %v", err)
+							client.Disconnect()
+							return
+						}
+						fmt.Printf("\nNo celular: WhatsApp > Aparelhos conectados > Conectar aparelho > Conectar com número de telefone\n")
+						fmt.Printf("Digite este código: %s\n\n", codigo)
+					}
+				} else if evt.Event == "code" {
 					fmt.Println("\nScan this QR code with your WhatsApp app:")
 					qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
 				} else if evt.Event == "success" {
@@ -1927,70 +2060,51 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 
 			// Store messages
 			for _, msg := range messages {
-				if msg == nil || msg.Message == nil {
+				webMsg := msg.GetMessage()
+				if webMsg == nil || webMsg.GetMessageTimestamp() == 0 {
+					continue
+				}
+				timestamp := time.Unix(int64(webMsg.GetMessageTimestamp()), 0)
+
+				// Reações guardadas dentro da própria mensagem
+				reacoesDoHistorico(client, messageStore, jid, chatJID, webMsg)
+
+				// Apagada para todos antes de o histórico chegar: vem só o aviso, sem a mensagem
+				if webMsg.GetMessageStubType() == waWeb.WebMessageInfo_REVOKE && webMsg.GetMessage() == nil {
+					if err := messageStore.MarcarApagada(webMsg.GetKey().GetID(), chatJID, timestamp); err != nil {
+						logger.Warnf("Failed to mark history message as deleted: %v", err)
+					}
+					continue
+				}
+				if webMsg.GetMessage() == nil {
+					continue
+				}
+
+				// Desembrulhada e com o autor certo (em grupo, o participante; não o grupo)
+				evt, sender := eventoDoHistorico(client, jid, webMsg)
+				isFromMe := evt.Info.IsFromMe
+
+				// Reação, edição, apagada e voto: mexem em outra mensagem, não criam linha
+				if e, ok := especialDoEvento(client, evt); ok {
+					if _, err := messageStore.aplicarEspecial(e, chatJID, sender, isFromMe, timestamp); err != nil {
+						logger.Warnf("Failed to store history %s: %v", e.tipo, err)
+					}
 					continue
 				}
 
 				// Extract text content
-				content := extractTextContent(msg.Message.Message)
+				content := extractTextContent(evt.Message)
 
-				// Hora da mensagem já aqui: o nome do arquivo de mídia sai dela
-				var horaDaMsg time.Time
-				if ts := msg.Message.GetMessageTimestamp(); ts != 0 {
-					horaDaMsg = time.Unix(int64(ts), 0)
-				}
-
-				// Extract media info
-				var mediaType, filename, url string
-				var mediaKey, fileSHA256, fileEncSHA256 []byte
-				var fileLength uint64
-
-				if msg.Message.Message != nil {
-					mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength = extractMediaInfo(msg.Message.Message, horaDaMsg)
-				}
+				// Extract media info (hora da mensagem: o nome do arquivo de mídia sai dela)
+				mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(evt.Message, timestamp)
 
 				// Skip messages with no content and no media
 				if content == "" && mediaType == "" {
 					continue
 				}
 
-				// Determine sender
-				var sender string
-				isFromMe := false
-				if msg.Message.Key != nil {
-					if msg.Message.Key.FromMe != nil {
-						isFromMe = *msg.Message.Key.FromMe
-					}
-					if !isFromMe && msg.Message.Key.Participant != nil && *msg.Message.Key.Participant != "" {
-						sender = *msg.Message.Key.Participant
-						if participant, err := types.ParseJID(sender); err == nil {
-							sender = remetenteGravado(resolvePN(client, participant, types.EmptyJID))
-						}
-					} else if isFromMe {
-						sender = client.Store.ID.User
-					} else {
-						sender = remetenteGravado(jid)
-					}
-				} else {
-					sender = remetenteGravado(jid)
-				}
-
-				// Store message
-				msgID := ""
-				if msg.Message.Key != nil && msg.Message.Key.ID != nil {
-					msgID = *msg.Message.Key.ID
-				}
-
-				// Get message timestamp
-				timestamp := time.Time{}
-				if ts := msg.Message.GetMessageTimestamp(); ts != 0 {
-					timestamp = time.Unix(int64(ts), 0)
-				} else {
-					continue
-				}
-
 				err = messageStore.StoreMessage(
-					msgID,
+					evt.Info.ID,
 					chatJID,
 					sender,
 					content,
@@ -2056,8 +2170,16 @@ func requestHistorySync(client *whatsmeow.Client) {
 }
 
 // documentMimeType returns the mimetype WhatsApp needs to show a document with the right icon and extension
+// Compactados ficam fixos: no Windows o mime do sistema vem do registro (.zip saía como
+// application/x-zip-compressed, .rar/.7z como application/x-compressed).
 func documentMimeType(ext string) string {
 	switch ext {
+	case "zip":
+		return "application/zip"
+	case "rar":
+		return "application/vnd.rar"
+	case "7z":
+		return "application/x-7z-compressed"
 	case "pdf":
 		return "application/pdf"
 	case "csv":
@@ -2075,7 +2197,9 @@ func documentMimeType(ext string) string {
 	return "application/octet-stream"
 }
 
-// analyzeOggOpus tries to extract duration and generate a simple waveform from an Ogg Opus file
+// analyzeOggOpus tries to extract duration and generate a simple waveform from an Ogg Opus file.
+// Arquivo malformado (página cortada, tabela de segmentos maior que o arquivo) não pode estourar
+// índice: toda leitura confere o tamanho antes.
 func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 	// Try to detect if this is a valid Ogg file by checking for the "OggS" signature
 	// at the beginning of the file
@@ -2085,14 +2209,16 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 
 	// Parse Ogg pages to find the last page with a valid granule position
 	var lastGranule uint64
-	var sampleRate uint32 = 48000 // Default Opus sample rate
+	// O granule do Opus conta sempre a 48 kHz (RFC 7845 §4); a taxa do OpusHead é só a do
+	// áudio original e não entra na conta da duração.
+	const opusGranuleRate = 48000
 	var preSkip uint16 = 0
 	var foundOpusHead bool
 
 	// Scan through the file looking for Ogg pages
 	for i := 0; i < len(data); {
-		// Check if we have enough data to read Ogg page header
-		if i+27 >= len(data) {
+		// Cabeçalho da página: 27 bytes
+		if i+27 > len(data) {
 			break
 		}
 
@@ -2109,7 +2235,7 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 		numSegments := int(data[i+26])
 
 		// Extract segment table
-		if i+27+numSegments >= len(data) {
+		if i+27+numSegments > len(data) {
 			break
 		}
 		segmentTable := data[i+27 : i+27+numSegments]
@@ -2119,33 +2245,32 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 		for _, segLen := range segmentTable {
 			pageSize += int(segLen)
 		}
+		// Página cortada no fim do arquivo: usa o que tem e para depois dela
+		fim := i + pageSize
+		if fim > len(data) {
+			fim = len(data)
+		}
 
 		// Check if we're looking at an OpusHead packet (should be in first few pages)
 		if !foundOpusHead && pageSeqNum <= 1 {
-			// Look for "OpusHead" marker in this page
-			pageData := data[i : i+pageSize]
+			// OpusHead: Magic(8) + Version(1) + Channels(1) + PreSkip(2) + SampleRate(4) + ...
+			pageData := data[i:fim]
 			headPos := bytes.Index(pageData, []byte("OpusHead"))
-			if headPos >= 0 && headPos+12 < len(pageData) {
-				// Found OpusHead, extract sample rate and pre-skip
-				// OpusHead format: Magic(8) + Version(1) + Channels(1) + PreSkip(2) + SampleRate(4) + ...
-				headPos += 8 // Skip "OpusHead" marker
-				// PreSkip is 2 bytes at offset 10
-				if headPos+12 <= len(pageData) {
-					preSkip = binary.LittleEndian.Uint16(pageData[headPos+10 : headPos+12])
-					sampleRate = binary.LittleEndian.Uint32(pageData[headPos+12 : headPos+16])
-					foundOpusHead = true
-					fmt.Printf("Found OpusHead: sampleRate=%d, preSkip=%d\n", sampleRate, preSkip)
-				}
+			if headPos >= 0 && headPos+16 <= len(pageData) {
+				preSkip = binary.LittleEndian.Uint16(pageData[headPos+10 : headPos+12])
+				sampleRate := binary.LittleEndian.Uint32(pageData[headPos+12 : headPos+16])
+				foundOpusHead = true
+				fmt.Printf("Found OpusHead: sampleRate=%d, preSkip=%d\n", sampleRate, preSkip)
 			}
 		}
 
-		// Keep track of last valid granule position
-		if granulePos != 0 {
+		// Keep track of last valid granule position (-1 = página sem pacote terminado)
+		if granulePos != 0 && granulePos != math.MaxUint64 {
 			lastGranule = granulePos
 		}
 
 		// Move to next page
-		i += pageSize
+		i = i + pageSize
 	}
 
 	if !foundOpusHead {
@@ -2153,9 +2278,12 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 	}
 
 	// Calculate duration based on granule position
-	if lastGranule > 0 {
-		// Formula for duration: (lastGranule - preSkip) / sampleRate
-		durationSeconds := float64(lastGranule-uint64(preSkip)) / float64(sampleRate)
+	if lastGranule > uint64(preSkip) {
+		// Formula for duration: (lastGranule - preSkip) / 48000
+		durationSeconds := float64(lastGranule-uint64(preSkip)) / opusGranuleRate
+		if durationSeconds > 300 {
+			durationSeconds = 300
+		}
 		duration = uint32(math.Ceil(durationSeconds))
 		fmt.Printf("Calculated Opus duration from granule: %f seconds (lastGranule=%d)\n",
 			durationSeconds, lastGranule)
@@ -2163,6 +2291,9 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 		// Fallback to rough estimation if granule position not found
 		fmt.Println("Warning: No valid granule position found, using estimation")
 		durationEstimate := float64(len(data)) / 2000.0 // Very rough approximation
+		if durationEstimate > 300 {
+			durationEstimate = 300
+		}
 		duration = uint32(durationEstimate)
 	}
 
