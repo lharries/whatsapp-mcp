@@ -172,6 +172,14 @@ By default, just the metadata of the media is stored in the local database. The 
 - If you encounter permission issues when running uv, you may need to add it to your PATH or use the full path to the executable.
 - Make sure both the Go application and the Python server are running for the integration to work properly.
 
+### Connection Fails With `websocket: close 1006 (abnormal closure): unexpected EOF`
+
+This (or `Client outdated (405)`) means the whatsmeow version is too old for WhatsApp's servers. Pull the latest version of this repo, then run `go mod tidy` in `whatsapp-bridge` and restart the bridge. The bridge now needs Go 1.26+; Go 1.21+ downloads it automatically.
+
+### Local API Port
+
+The bridge's local API listens on `127.0.0.1:8080` only, and is not reachable from other machines. If port 8080 is already in use (Docker often uses it), set `WHATSAPP_BRIDGE_PORT` to a free port for **both** the bridge and the MCP server, e.g. by adding `"env": {"WHATSAPP_BRIDGE_PORT": "18741"}` to the MCP server entry in your client config. The MCP server refuses to talk to anything on that port that is not the bridge.
+
 ### Authentication Issues
 
 - **QR Code Not Displaying**: If the QR code doesn't appear, try restarting the authentication script. If issues persist, check if your terminal supports displaying QR codes.
