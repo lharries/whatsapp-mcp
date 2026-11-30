@@ -1447,5 +1447,21 @@ class TestMotivoDaPonte(unittest.TestCase):
         self.assertEqual(f(None), genérico)
 
 
+class TestNomesNoMcp(Base):
+    """As ferramentas do MCP também não podem mostrar nome de perfil como contato salvo."""
+
+    def test_salvo_sai_limpo(self):
+        self.assertEqual(wa.nome_para_mostrar(JID_TEL), "João Silva")
+        self.assertEqual(wa.display_chat_name(JID_LID, None), "João Silva")
+
+    def test_so_perfil_sai_com_til_e_telefone(self):
+        self.assertEqual(wa.nome_para_mostrar(f"{LID_MARIA}@lid"), f"~ Maria ({TEL_MARIA})")
+        self.assertEqual(wa.get_sender_name(LID_MARIA), f"~ Maria ({TEL_MARIA})")
+
+    def test_nome_guardado_no_chat_nao_vale_em_conversa_individual(self):
+        self.assertEqual(wa.display_chat_name(JID_ANA, "Ana Paula"), TEL_ANA)
+        self.assertEqual(wa.display_chat_name(GRUPO, "Família Silva"), "Família Silva")
+
+
 if __name__ == "__main__":
     unittest.main()

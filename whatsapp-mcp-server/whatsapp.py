@@ -101,51 +101,9 @@ class MessageContext:
     after: List[Message]
 
 def get_sender_name(sender_jid: str) -> str:
-    name = get_contact_name(sender_jid)
-    if name:
-        return name
-    try:
-        conn = conectar(MESSAGES_DB_PATH)
-        cursor = conn.cursor()
+    # Só a agenda dá nome "confiável"; o resto sai marcado com "~" (ver nome_para_mostrar).
+    return nome_para_mostrar(sender_jid)
 
-        # First try matching by exact JID
-        cursor.execute("""
-            SELECT name
-            FROM chats
-            WHERE jid = ?
-            LIMIT 1
-        """, (sender_jid,))
-
-        result = cursor.fetchone()
-
-        # If no result, try looking for the number within JIDs
-        if not result:
-            # Extract the phone number part if it's a JID
-            if '@' in sender_jid:
-                phone_part = sender_jid.split('@')[0]
-            else:
-                phone_part = sender_jid
-
-            cursor.execute("""
-                SELECT name
-                FROM chats
-                WHERE jid LIKE ?
-                LIMIT 1
-            """, (f"%{phone_part}%",))
-
-            result = cursor.fetchone()
-
-        if result and result[0] and not result[0].isdigit():
-            return result[0]
-
-        return phone_of(sender_jid)
-
-    except sqlite3.Error as e:
-        _log(f"Database error while getting sender name: {e}")
-        return sender_jid
-    finally:
-        if 'conn' in locals():
-            conn.close()
 
 @dataclass
 class Agenda:
@@ -249,10 +207,26 @@ def jids_named(query: str) -> List[str]:
     users = [u for u, n in get_agenda().names.items() if q in n.lower()]
     return sorted({j for u in users for j in direct_chat_jids(u)})
 
+def nome_para_mostrar(jid: str) -> str:
+    """Nome de pessoa para mostrar: o da agenda do dono; senão "~ nome do perfil (telefone)".
+
+    Nome de perfil (push/empresa) é escolhido pela própria pessoa: um estranho pode se chamar
+    "Mãe" ou o nome do banco. Por isso nunca sai igual a um contato salvo (como no app).
+    """
+    nome, salvo = get_contact_name_info(jid)
+    telefone = phone_of(jid)
+    if salvo:
+        return nome
+    if nome:
+        return f"~ {nome} ({telefone})"
+    return telefone
+
 def display_chat_name(jid: str, stored_name: Optional[str]) -> Optional[str]:
-    if jid.endswith('@g.us') or (stored_name and not stored_name.isdigit()):
-        return stored_name
-    return get_contact_name(jid) or phone_of(jid)
+    # Grupo, status, canal: o nome guardado. Conversa individual: só a agenda vale, porque o
+    # chats.name de quem não está salvo é o nome de perfil que a própria pessoa escolheu.
+    if jid.endswith(('@s.whatsapp.net', '@lid')):
+        return nome_para_mostrar(jid)
+    return stored_name
 
 def _in(column: str, values: List[str]) -> str:
     return f"{column} IN ({','.join('?' * len(values))})"
