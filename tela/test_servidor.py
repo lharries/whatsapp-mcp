@@ -13,6 +13,7 @@ import json
 import os
 import socket
 import sqlite3
+import struct
 import sys
 import tempfile
 import threading
@@ -62,6 +63,7 @@ class PonteFalsa(BaseHTTPRequestHandler):
     respostas = {}         # caminho -> (status, corpo dict ou str)
     ao_baixar = None       # chamado no /download, antes de responder (simula o arquivo baixado)
     atraso = 0             # segundos antes de responder (simula a ponte travada)
+    cortar = 0             # quantas próximas chamadas cortar com RST, sem responder
 
     def log_message(self, *args):
         pass
@@ -71,6 +73,13 @@ class PonteFalsa(BaseHTTPRequestHandler):
         corpo = json.loads(self.rfile.read(tamanho) or b"{}")
         caminho = self.path[len("/api"):] if self.path.startswith("/api") else self.path
         PonteFalsa.chamadas.append((caminho, corpo))
+        if PonteFalsa.cortar:
+            PonteFalsa.cortar -= 1
+            # SO_LINGER 0: fecha com RST, como o Windows fazia com a ponte de antes
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.close_connection = True
+            self.connection.close()
+            return
         if caminho == "/download" and PonteFalsa.ao_baixar:
             PonteFalsa.ao_baixar()
         if PonteFalsa.atraso:
@@ -199,6 +208,7 @@ class Base(unittest.TestCase):
         PonteFalsa.respostas = {}
         PonteFalsa.ao_baixar = None
         PonteFalsa.atraso = 0
+        PonteFalsa.cortar = 0
 
         # Trava: nada deste teste aponta para a pasta real da ponte.
         for caminho in (servidor.MENSAGENS_DB, wa.CONTACTS_DB_PATH, servidor.STORE):
@@ -618,6 +628,18 @@ class TestEstado(Base):
     def test_ponte_sem_internet(self):
         PonteFalsa.respostas["/status"] = (200, {"conectado": False})
         self.assertFalse(self._ponte_de_verdade())
+
+    def test_conexao_cortada_uma_vez_nao_e_ponte_desligada(self):
+        PonteFalsa.respostas["/status"] = (200, {"conectado": True})
+        PonteFalsa.cortar = 1
+        self.assertTrue(self._ponte_de_verdade())
+        self.assertEqual([c for c, _ in PonteFalsa.chamadas].count("/status"), 2)
+
+    def test_conexao_cortada_sempre_e_ponte_desligada(self):
+        PonteFalsa.respostas["/status"] = (200, {"conectado": True})
+        PonteFalsa.cortar = 5
+        self.assertFalse(self._ponte_de_verdade())
+        self.assertEqual([c for c, _ in PonteFalsa.chamadas].count("/status"), 2)
 
     def test_ponte_antiga_sem_status(self):
         PonteFalsa.respostas.pop("/status", None)  # a falsa responde 404

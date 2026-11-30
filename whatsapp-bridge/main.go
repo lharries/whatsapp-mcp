@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"mime"
@@ -1331,6 +1332,15 @@ func soChamadaLocal(port int, h http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
+		// Lê o corpo inteiro antes de responder. Com "Connection: close" (o urllib manda) o Go
+		// não lê o que sobrou, e o Windows fecha a conexão com RST: quem chamou recebia "conexão
+		// cortada" em ~2% das vezes, e a tela dizia "ponte desligada" ou "envio não confirmado".
+		corpo, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		if err != nil {
+			http.Error(w, "Request body too large or unreadable", http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(corpo))
 		h(w, r)
 	}
 }

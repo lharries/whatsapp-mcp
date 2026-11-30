@@ -111,7 +111,12 @@ def modo_de_envio() -> str:
 
 def ponte_ligada() -> bool:
     """Ponte de pé E ligada ao WhatsApp. Sem internet ela atende na porta, mas não envia nem baixa."""
-    status, corpo = chamar_ponte("/status", {}, tempo=2)
+    # Conexão cortada no meio não é ponte desligada (a ponte de antes de 30/11 respondia sem ler
+    # o corpo, e o Windows cortava ~2% das vezes): tenta mais uma vez antes de dar o aviso.
+    for _ in range(2):
+        status, corpo = chamar_ponte("/status", {}, tempo=2)
+        if status != PONTE_INCERTA:
+            break
     if status == 200:
         try:
             return bool(json.loads(corpo).get("conectado"))
