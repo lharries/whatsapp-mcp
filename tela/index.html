@@ -122,7 +122,9 @@ mark { background: var(--mark); color: inherit; border-radius: 2px; }
 .midia { margin: 2px 0 4px; }
 .midia img { display: block; max-width: min(300px, 100%); max-height: 300px; border-radius: 6px; cursor: zoom-in; }
 .midia video { display: block; max-width: min(320px, 100%); max-height: 320px; border-radius: 6px; }
-.midia audio { display: block; width: min(280px, 100%); }
+/* largura fixa: com só "%" o balão (que encolhe ao conteúdo) espremia o player num círculo */
+.midia audio { display: block; width: 300px; max-width: 100%; height: 40px; }
+.midia video { width: 320px; }
 .foto-espera { width: 220px; max-width: 100%; height: 160px; border-radius: 6px; background: var(--painel2); display: grid; place-items: center; color: var(--suave); font-size: 12px; text-align: center; padding: 8px; }
 .botao-midia { border: 1px solid var(--borda); background: var(--painel2); border-radius: 8px; padding: 6px 10px; }
 .doc { color: var(--acento); }
