@@ -50,6 +50,13 @@ the way to keep out someone memberDMs lets in.
     "memberDMs": true,
     "denyRead": [{"id": "447700900001", "name": "A friend"}]
 
+"unlinkGraceDays": 14 (off unless set) keeps a group readable for that many
+days after it is unlinked from a community this instance reads in full, so
+long as it has not been linked to another community since - an
+organisation moving its groups between communities would otherwise cut off
+each group, and the DMs of its members, until the move is finished. It
+widens reads only. The bridge records unlinks in group_events.
+
 The bare string "*" (no object wrapper) allows every chat for that scope -
 only use this for an explicit, intentionally-unrestricted instance.
 
@@ -99,6 +106,7 @@ class Config(NamedTuple):
     write: Scope
     member_dms: bool = False
     deny: frozenset[str] = frozenset()
+    unlink_grace_days: int = 0
 
 
 class AllowlistError(Exception):
@@ -145,6 +153,11 @@ def _parse(path: str) -> Config:
     member_dms = config.get("memberDMs", False)
     if not isinstance(member_dms, bool):
         raise AllowlistError(f"Allowlist config at {path} has a non-boolean 'memberDMs': {member_dms!r}")
+    grace = config.get("unlinkGraceDays", 0)
+    if isinstance(grace, bool) or not isinstance(grace, int) or grace < 0:
+        raise AllowlistError(
+            f"Allowlist config at {path} has an 'unlinkGraceDays' that is not a whole number of days: {grace!r}"
+        )
     deny = config.get("denyRead", [])
     if not isinstance(deny, list):
         raise AllowlistError(f"Allowlist config at {path} has a 'denyRead' that is not a list")
@@ -157,6 +170,7 @@ def _parse(path: str) -> Config:
         write=_load_scope(config, path, "allowWrite", allow_empty=True),
         member_dms=member_dms,
         deny=frozenset(jid for jid, _ in deny_ids),
+        unlink_grace_days=grace,
     )
 
 
@@ -242,6 +256,28 @@ def _expand_communities(cursor: Optional[sqlite3.Cursor], scope: Scope) -> froze
     return jids | {row[0] for row in cursor.fetchall()}
 
 
+def _recently_unlinked(cursor: Optional[sqlite3.Cursor], scope: Scope, days: int) -> frozenset[str]:
+    """Groups unlinked from one of the scope's communities in the last `days`
+    days and linked to no community since."""
+    if cursor is None or not scope.communities or days <= 0:
+        return frozenset()
+    slots = ",".join("?" for _ in scope.communities)
+    try:
+        # Timestamps carry a UTC offset, so compare them through julianday().
+        cursor.execute(
+            f"""SELECT DISTINCT e.participant
+                FROM group_events e
+                JOIN group_links l ON l.group_jid = e.participant
+                WHERE e.kind = 'unlink' AND e.chat_jid IN ({slots})
+                  AND l.parent_jid = ''
+                  AND julianday(e.timestamp) >= julianday('now', ?)""",
+            (*scope.communities, f"-{days} days"),
+        )
+    except sqlite3.OperationalError:
+        return frozenset()
+    return frozenset(row[0] for row in cursor.fetchall())
+
+
 def _expand(cursor: Optional[sqlite3.Cursor], scope: Scope) -> frozenset[str]:
     return _expand_aliases(cursor, _expand_communities(cursor, scope))
 
@@ -303,8 +339,13 @@ def _member_dms(cursor: sqlite3.Cursor, readable: frozenset[str]) -> frozenset[s
     return frozenset(only_inside) - saved_contacts(cursor, only_inside)
 
 
+def read_scope(cursor: Optional[sqlite3.Cursor], config: Config) -> frozenset[str]:
+    """allowRead expanded, before memberDMs and denyRead."""
+    return _expand(cursor, config.read) | _recently_unlinked(cursor, config.read, config.unlink_grace_days)
+
+
 def _readable(cursor: Optional[sqlite3.Cursor], config: Config) -> frozenset[str]:
-    jids = _expand(cursor, config.read)
+    jids = read_scope(cursor, config)
     if config.member_dms and cursor is not None:
         jids |= _expand_aliases(cursor, _member_dms(cursor, jids))
     return jids - _expand_aliases(cursor, config.deny)

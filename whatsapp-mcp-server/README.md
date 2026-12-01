@@ -119,6 +119,12 @@ version.
   one-to-one as well as in the groups, without taking in friends who are in
   them too. Membership comes from the bridge's `group_participants`, read
   per check. Reads only: sending still needs `allowWrite`.
+- `"unlinkGraceDays": 14` (off unless set) keeps a group readable for that
+  many days after it is unlinked from a community covered by
+  `"include": "community"`, until it is linked to another community. Moving a
+  group between communities otherwise cuts off the group and, under
+  `memberDMs`, its members' DMs until the move is finished. Unlinks come
+  from the bridge's `group_events`. Reads only.
 - `"denyRead"` lists chats that are never readable, whatever admits them.
   It is how to keep out someone `memberDMs` lets in, and cannot be combined
   with `"allowRead": "*"`.

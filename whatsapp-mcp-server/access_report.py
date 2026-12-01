@@ -19,7 +19,7 @@ def member_dm_report() -> Dict[str, List[Dict[str, Any]]]:
     conn = connect()
     try:
         cursor = conn.cursor()
-        readable = access_control._expand(cursor, config.read)
+        readable = access_control.read_scope(cursor, config)
         candidates = access_control.member_dm_candidates(cursor, readable)
         cursor.execute(
             "SELECT jid FROM chats WHERE jid LIKE '%@s.whatsapp.net' OR jid LIKE '%@lid'"
