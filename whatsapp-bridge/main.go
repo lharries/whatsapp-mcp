@@ -238,6 +238,13 @@ type EditMessageRequest struct {
 	Message   string `json:"message"`
 }
 
+// ForwardMessageRequest represents the request body for the forward message API
+type ForwardMessageRequest struct {
+	ChatJID   string `json:"chat_jid"`
+	MessageID string `json:"message_id"`
+	Recipient string `json:"recipient"`
+}
+
 // DeleteMessageRequest represents the request body for the delete message API
 type DeleteMessageRequest struct {
 	ChatJID   string `json:"chat_jid"`
@@ -281,6 +288,31 @@ type SendMessageRequest struct {
 }
 
 // Function to send a WhatsApp message. Returns the ID of the sent message so it can be edited or deleted later.
+// mediaTypeOf picks the WhatsApp media type and mime type from a file name's extension.
+func mediaTypeOf(name string) (whatsmeow.MediaType, string) {
+	fileExt := strings.ToLower(name[strings.LastIndex(name, ".")+1:])
+	switch fileExt {
+	case "jpg", "jpeg":
+		return whatsmeow.MediaImage, "image/jpeg"
+	case "png":
+		return whatsmeow.MediaImage, "image/png"
+	case "gif":
+		return whatsmeow.MediaImage, "image/gif"
+	case "webp":
+		return whatsmeow.MediaImage, "image/webp"
+	case "ogg":
+		return whatsmeow.MediaAudio, "audio/ogg; codecs=opus"
+	case "mp4":
+		return whatsmeow.MediaVideo, "video/mp4"
+	case "avi":
+		return whatsmeow.MediaVideo, "video/avi"
+	case "mov":
+		return whatsmeow.MediaVideo, "video/quicktime"
+	default:
+		return whatsmeow.MediaDocument, "application/octet-stream"
+	}
+}
+
 func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string) (bool, string, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp", ""
@@ -307,48 +339,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 			return false, fmt.Sprintf("Error reading media file: %v", err), ""
 		}
 
-		// Determine media type and mime type based on file extension
-		fileExt := strings.ToLower(mediaPath[strings.LastIndex(mediaPath, ".")+1:])
-		var mediaType whatsmeow.MediaType
-		var mimeType string
-
-		// Handle different media types
-		switch fileExt {
-		// Image types
-		case "jpg", "jpeg":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/jpeg"
-		case "png":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/png"
-		case "gif":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/gif"
-		case "webp":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/webp"
-
-		// Audio types
-		case "ogg":
-			mediaType = whatsmeow.MediaAudio
-			mimeType = "audio/ogg; codecs=opus"
-
-		// Video types
-		case "mp4":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/mp4"
-		case "avi":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/avi"
-		case "mov":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/quicktime"
-
-		// Document types (for any other file type)
-		default:
-			mediaType = whatsmeow.MediaDocument
-			mimeType = "application/octet-stream"
-		}
+		mediaType, mimeType := mediaTypeOf(mediaPath)
 
 		// Upload media to WhatsApp servers
 		resp, err := client.Upload(context.Background(), mediaData, mediaType)
@@ -458,23 +449,94 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		return false, fmt.Sprintf("Error sending message: %v", err), ""
 	}
 
-	// WhatsApp does not echo our own sends back to us, so store the message here.
-	// Without it, list_messages would not show it and it could not be edited or deleted by ID.
-	if messageStore != nil {
-		chatJID := recipientJID.String()
-		sender := ""
-		if client.Store.ID != nil {
-			sender = client.Store.ID.User
+	storeSent(client, messageStore, recipientJID, resp, message,
+		storedMediaType, storedFilename, storedURL, storedMediaKey, storedFileSHA256, storedFileEncSHA256, storedFileLength)
+	return true, fmt.Sprintf("Message sent to %s (message ID: %s)", recipient, resp.ID), resp.ID
+}
+
+// storeSent keeps a message we sent in the local database. WhatsApp does not echo our own sends back to us,
+// so without it list_messages would not show it and it could not be edited, deleted or forwarded by ID.
+func storeSent(client *whatsmeow.Client, messageStore *MessageStore, recipientJID types.JID, resp whatsmeow.SendResponse, text,
+	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) {
+	if messageStore == nil {
+		return
+	}
+	chatJID := recipientJID.String()
+	sender := ""
+	if client.Store.ID != nil {
+		sender = client.Store.ID.User
+	}
+	if err := messageStore.EnsureChat(chatJID, recipientJID.User, resp.Timestamp); err != nil {
+		fmt.Printf("Failed to store chat for sent message: %v\n", err)
+	} else if err := messageStore.StoreMessage(resp.ID, chatJID, sender, text, resp.Timestamp, true,
+		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength); err != nil {
+		fmt.Printf("Failed to store sent message: %v\n", err)
+	}
+}
+
+// forwardWhatsAppMessage sends a stored message on to another chat, marked "Forwarded" like the phone does.
+// Media is not uploaded again: the new message points at the same file on WhatsApp's servers, as a phone forward does.
+func forwardWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, chatJID, messageID, recipient string) (bool, string, string) {
+	if !client.IsConnected() {
+		return false, "Not connected to WhatsApp", ""
+	}
+	recipientJID, err := parseRecipientJID(recipient)
+	if err != nil {
+		return false, fmt.Sprintf("Error parsing JID: %v", err), ""
+	}
+	var fileLength sql.NullInt64
+	var content, mediaType, filename, url sql.NullString
+	var mediaKey, fileSHA256, fileEncSHA256 []byte
+	err = messageStore.db.QueryRow(
+		"SELECT content, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length FROM messages WHERE id = ? AND chat_jid = ?",
+		messageID, chatJID,
+	).Scan(&content, &mediaType, &filename, &url, &mediaKey, &fileSHA256, &fileEncSHA256, &fileLength)
+	if err != nil {
+		return false, fmt.Sprintf("Message %s not found in chat %s", messageID, chatJID), ""
+	}
+	text := content.String
+
+	forwarded := &waProto.ContextInfo{IsForwarded: proto.Bool(true), ForwardingScore: proto.Uint32(1)}
+	msg := &waProto.Message{}
+	if mediaType.String == "" {
+		msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{Text: proto.String(text), ContextInfo: forwarded}
+	} else {
+		if url.String == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 || fileLength.Int64 == 0 {
+			return false, "This message's media details were not saved, so it cannot be forwarded", ""
 		}
-		if err := messageStore.EnsureChat(chatJID, recipientJID.User, resp.Timestamp); err != nil {
-			fmt.Printf("Failed to store chat for sent message: %v\n", err)
-		} else if err := messageStore.StoreMessage(resp.ID, chatJID, sender, message, resp.Timestamp, true,
-			storedMediaType, storedFilename, storedURL, storedMediaKey, storedFileSHA256, storedFileEncSHA256, storedFileLength); err != nil {
-			fmt.Printf("Failed to store sent message: %v\n", err)
+		directPath := extractDirectPathFromURL(url.String)
+		length := uint64(fileLength.Int64)
+		_, mimeType := mediaTypeOf(filename.String)
+		switch mediaType.String {
+		case "image":
+			msg.ImageMessage = &waProto.ImageMessage{Caption: proto.String(text), Mimetype: proto.String(mimeType),
+				URL: proto.String(url.String), DirectPath: proto.String(directPath), MediaKey: mediaKey,
+				FileEncSHA256: fileEncSHA256, FileSHA256: fileSHA256, FileLength: &length, ContextInfo: forwarded}
+		case "video":
+			msg.VideoMessage = &waProto.VideoMessage{Caption: proto.String(text), Mimetype: proto.String(mimeType),
+				URL: proto.String(url.String), DirectPath: proto.String(directPath), MediaKey: mediaKey,
+				FileEncSHA256: fileEncSHA256, FileSHA256: fileSHA256, FileLength: &length, ContextInfo: forwarded}
+		case "audio":
+			msg.AudioMessage = &waProto.AudioMessage{Mimetype: proto.String(mimeType),
+				URL: proto.String(url.String), DirectPath: proto.String(directPath), MediaKey: mediaKey,
+				FileEncSHA256: fileEncSHA256, FileSHA256: fileSHA256, FileLength: &length, ContextInfo: forwarded}
+		case "document":
+			msg.DocumentMessage = &waProto.DocumentMessage{Title: proto.String(filename.String), FileName: proto.String(filename.String),
+				Caption: proto.String(text), Mimetype: proto.String(mimeType),
+				URL: proto.String(url.String), DirectPath: proto.String(directPath), MediaKey: mediaKey,
+				FileEncSHA256: fileEncSHA256, FileSHA256: fileSHA256, FileLength: &length, ContextInfo: forwarded}
+		default:
+			return false, fmt.Sprintf("Forwarding %s messages is not supported", mediaType.String), ""
 		}
 	}
 
-	return true, fmt.Sprintf("Message sent to %s (message ID: %s)", recipient, resp.ID), resp.ID
+	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
+	if err != nil {
+		return false, fmt.Sprintf("Error forwarding message: %v", err), ""
+	}
+	storeSent(client, messageStore, recipientJID, resp, text,
+		mediaType.String, filename.String, url.String, mediaKey, fileSHA256, fileEncSHA256, uint64(fileLength.Int64))
+	return true, fmt.Sprintf("Message forwarded to %s (message ID: %s)", recipient, resp.ID), resp.ID
 }
 
 // Function to edit the text of a message you sent. WhatsApp only allows this for a short time after sending.
@@ -849,12 +911,9 @@ func extractDirectPathFromURL(url string) string {
 		return url // Return original URL if parsing fails
 	}
 
-	pathPart := parts[1]
-
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
-
-	// Create proper direct path format
+	// The query (ccb, oh, oe, _nc_sid) is part of the signed direct path: without it the media server
+	// answers 403. Only mms3 belongs to the full URL.
+	pathPart := strings.Replace(parts[1], "&mms3=true", "", 1)
 	return "/" + pathPart
 }
 
@@ -905,6 +964,30 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			Message:   message,
 			MessageID: messageID,
 		})
+	})
+
+	// Handler for forwarding a stored message to another chat
+	http.HandleFunc("/api/forward", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req ForwardMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+		if req.ChatJID == "" || req.MessageID == "" || req.Recipient == "" {
+			http.Error(w, "Chat JID, message ID and recipient are required", http.StatusBadRequest)
+			return
+		}
+		success, message, messageID := forwardWhatsAppMessage(client, messageStore, req.ChatJID, req.MessageID, req.Recipient)
+		fmt.Println("Message forwarded", success, message)
+		w.Header().Set("Content-Type", "application/json")
+		if !success {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		json.NewEncoder(w).Encode(SendMessageResponse{Success: success, Message: message, MessageID: messageID})
 	})
 
 	// Handler for editing a sent message

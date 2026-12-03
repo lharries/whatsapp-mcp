@@ -712,6 +712,19 @@ def edit_message(chat_jid: str, message_id: str, new_message: str) -> Tuple[bool
     })
     return success, status_message
 
+def forward_message(chat_jid: str, message_id: str, recipient: str) -> Tuple[bool, str, Optional[str]]:
+    if not chat_jid or not message_id:
+        return False, "Chat JID and message ID must be provided", ""
+
+    if not recipient:
+        return False, "Recipient must be provided", ""
+
+    return _post_to_bridge("forward", {
+        "chat_jid": chat_jid,
+        "message_id": message_id,
+        "recipient": recipient,
+    })
+
 def delete_message(chat_jid: str, message_id: str, sender_jid: str = "") -> Tuple[bool, str]:
     if not chat_jid or not message_id:
         return False, "Chat JID and message ID must be provided"

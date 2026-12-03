@@ -14,6 +14,7 @@ from whatsapp import (
     send_audio_message as whatsapp_audio_voice_message,
     edit_message as whatsapp_edit_message,
     delete_message as whatsapp_delete_message,
+    forward_message as whatsapp_forward_message,
     download_media as whatsapp_download_media
 )
 
@@ -243,6 +244,25 @@ def edit_message(chat_jid: str, message_id: str, new_message: str) -> Dict[str, 
     return {
         "success": success,
         "message": status_message
+    }
+
+@mcp.tool()
+def forward_message(chat_jid: str, message_id: str, recipient: str) -> Dict[str, Any]:
+    """Forward a message to another chat, shown there as "Forwarded" like a forward from the phone. Works for text, images, videos, audio and documents; media is not uploaded again.
+    
+    Args:
+        chat_jid: The JID of the chat the message is in now (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
+        message_id: The ID of the message to forward (returned by send_message or send_file, or shown by list_messages)
+        recipient: Where to forward it: a phone number with country code but no + or other symbols, or a JID (a group JID like "123456789@g.us")
+    
+    Returns:
+        A dictionary containing success status, a status message and the ID of the new message
+    """
+    success, status_message, message_id = whatsapp_forward_message(chat_jid, message_id, recipient)
+    return {
+        "success": success,
+        "message": status_message,
+        "message_id": message_id
     }
 
 @mcp.tool()

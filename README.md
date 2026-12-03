@@ -141,6 +141,7 @@ Claude can access the following tools to interact with WhatsApp:
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
 - **edit_message**: Edit the text of a message you sent
 - **delete_message**: Delete a message for everyone (your own messages, or other people's in groups you admin)
+- **forward_message**: Forward a message to another chat, marked "Forwarded"
 - **download_media**: Download media from a WhatsApp message and get the local file path
 
 ### Media Handling Features
@@ -167,6 +168,7 @@ Every send tool returns the ID of the message it sent, and `list_messages` shows
 
 - **edit_message** takes the chat JID, the message ID and the new text. WhatsApp only allows editing your own text messages, and only for about 20 minutes after sending. The tool says so plainly when a message is too old, has media, or was sent by someone else.
 - **delete_message** takes the chat JID and the message ID and deletes it for everyone. To delete someone else's message in a group where you are an admin, also pass `sender_jid`.
+- **forward_message** takes the chat JID and message ID of the message, and the recipient. Text, images, videos, audio and documents are sent on marked "Forwarded", like a forward from the phone, and media is not uploaded again.
 
 Messages sent through the MCP are now saved in the local database too, so they show up in `list_messages` straight away.
 
