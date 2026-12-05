@@ -3,6 +3,7 @@ from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
 import os.path
+from pathlib import Path
 import requests
 import json
 import audio
@@ -47,48 +48,124 @@ class MessageContext:
     before: List[Message]
     after: List[Message]
 
-def get_sender_name(sender_jid: str) -> str:
-    try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
-        cursor = conn.cursor()
-        
-        # First try matching by exact JID
-        cursor.execute("""
-            SELECT name
-            FROM chats
-            WHERE jid = ?
-            LIMIT 1
-        """, (sender_jid,))
-        
-        result = cursor.fetchone()
-        
-        # If no result, try looking for the number within JIDs
-        if not result:
-            # Extract the phone number part if it's a JID
-            if '@' in sender_jid:
-                phone_part = sender_jid.split('@')[0]
+def _open_readonly(path):
+    """URI mode=ro never creates a missing store (including paths with URI chars)."""
+    return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def _human_name(value):
+    """Reject identifier/phone placeholders without altering actual saved names."""
+    if not isinstance(value, str) or not value.strip() or value.endswith(("@lid", "@s.whatsapp.net", "@g.us")):
+        return None
+    compact = "".join(c for c in value if c not in "+-()." and not c.isspace())
+    return value if compact and not compact.isdecimal() else None
+
+
+class _ContactNames:
+    """Per-call read-only snapshot; no stale process cache or database mutations."""
+
+    def __init__(self):
+        self.contacts = {}
+        self.lid_map = {}
+        conn = None
+        try:
+            conn = _open_readonly(os.path.join(os.path.dirname(MESSAGES_DB_PATH), "whatsapp.db"))
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(whatsmeow_contacts)")}
+            # Contacts are scoped by our_jid. Never mix devices or guess an owner.
+            if not {"our_jid", "their_jid"}.issubset(columns):
+                return
+            owners = {row[0] for row in conn.execute(
+                "SELECT DISTINCT our_jid FROM whatsmeow_contacts") if row[0]}
+            device_columns = {row[1] for row in conn.execute("PRAGMA table_info(whatsmeow_device)")}
+            if "jid" in device_columns:
+                devices = {row[0] for row in conn.execute("SELECT jid FROM whatsmeow_device") if row[0]}
+                if len(devices) != 1:
+                    return
+                owner = next(iter(devices))
+            elif len(owners) == 1:
+                owner = next(iter(owners))
             else:
-                phone_part = sender_jid
-                
-            cursor.execute("""
-                SELECT name
-                FROM chats
-                WHERE jid LIKE ?
-                LIMIT 1
-            """, (f"%{phone_part}%",))
-            
-            result = cursor.fetchone()
-        
-        if result and result[0]:
-            return result[0]
-        else:
-            return sender_jid
-        
-    except sqlite3.Error as e:
-        print(f"Database error while getting sender name: {e}")
+                return
+            fields = [field for field in ("full_name", "first_name", "business_name", "push_name")
+                      if field in columns]
+            if fields:
+                rows = conn.execute(
+                    "SELECT their_jid, " + ", ".join(fields) +
+                    " FROM whatsmeow_contacts WHERE our_jid = ?", (owner,))
+                self.contacts = {row[0]: dict(zip(fields, row[1:])) for row in rows}
+            map_columns = {row[1] for row in conn.execute("PRAGMA table_info(whatsmeow_lid_map)")}
+            if {"lid", "pn"}.issubset(map_columns):
+                # Current whatsmeow mappings are global, bare numeric identities.
+                # Support scoped variants only when constrained to this owner.
+                sql = "SELECT lid, pn FROM whatsmeow_lid_map"
+                params = ()
+                if "our_jid" in map_columns:
+                    sql += " WHERE our_jid = ?"
+                    params = (owner,)
+                self.lid_map = {lid: pn for lid, pn in conn.execute(sql, params)
+                                if isinstance(lid, str) and lid.isdecimal()
+                                and isinstance(pn, str) and pn.isdecimal()}
+        except (sqlite3.Error, OSError, ValueError):
+            # Optional, missing, old, locked or unreadable store: original names survive.
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def phone_number(self, jid):
+        user, _, server = jid.partition("@")
+        return self.lid_map.get(user, user) if server == "lid" else user
+
+    def name(self, jid, original):
+        if jid.endswith("@g.us"):
+            return original
+        direct = self.contacts.get(jid, {})
+        mapped = {}
+        if jid.endswith("@lid"):
+            pn = self.lid_map.get(jid.split("@", 1)[0])
+            if pn:
+                mapped = self.contacts.get(pn + "@s.whatsapp.net", {})
+        # Saved phone FullName outranks the LID's profile name. All values are
+        # returned verbatim; no first-name extraction or identifier substring lookup.
+        candidates = [record.get(field) for field in ("full_name", "first_name")
+                      for record in (mapped, direct)]
+        candidates.append(original)
+        candidates.extend(record.get(field) for field in ("business_name", "push_name")
+                          for record in (mapped, direct))
+        return next((name for value in candidates if (name := _human_name(value))), original)
+
+
+def _connect_messages():
+    conn = _open_readonly(MESSAGES_DB_PATH)
+    names = _ContactNames()
+    conn.create_function("resolved_name", 2, names.name)
+    conn.create_function("resolved_phone", 1, names.phone_number)
+    return conn
+
+
+def get_sender_name(sender_jid: str) -> str:
+    conn = None
+    try:
+        conn = _connect_messages()
+        # The bridge stores Message.sender as Sender.User (a bare PN or LID).
+        # Try only exact identities, never LIKE/substring matching of identifiers.
+        identities = [sender_jid]
+        if sender_jid.isdecimal():
+            identities.extend([sender_jid + "@s.whatsapp.net", sender_jid + "@lid"])
+        fallback = sender_jid
+        for identity in identities:
+            result = conn.execute("""
+                SELECT resolved_name(?, (SELECT name FROM chats WHERE jid = ?))
+            """, (identity, identity)).fetchone()[0]
+            if _human_name(result):
+                return result
+            if identity == sender_jid and result:
+                fallback = result
+        return fallback
+    except sqlite3.Error:
         return sender_jid
     finally:
-        if 'conn' in locals():
+        if conn is not None:
             conn.close()
 
 def format_message(message: Message, show_chat_info: bool = True) -> None:
@@ -135,11 +212,11 @@ def list_messages(
 ) -> List[Message]:
     """Get messages matching the specified criteria with optional context."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_messages()
         cursor = conn.cursor()
         
         # Build base query
-        query_parts = ["SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type FROM messages"]
+        query_parts = ["SELECT messages.timestamp, messages.sender, resolved_name(chats.jid, chats.name), messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type FROM messages"]
         query_parts.append("JOIN chats ON messages.chat_jid = chats.jid")
         where_clauses = []
         params = []
@@ -230,12 +307,12 @@ def get_message_context(
 ) -> MessageContext:
     """Get context around a specific message."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_messages()
         cursor = conn.cursor()
         
         # Get the target message first
         cursor.execute("""
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type
+            SELECT messages.timestamp, messages.sender, resolved_name(chats.jid, chats.name), messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.id = ?
@@ -258,7 +335,7 @@ def get_message_context(
         
         # Get messages before
         cursor.execute("""
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type
+            SELECT messages.timestamp, messages.sender, resolved_name(chats.jid, chats.name), messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.chat_jid = ? AND messages.timestamp < ?
@@ -281,7 +358,7 @@ def get_message_context(
         
         # Get messages after
         cursor.execute("""
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type
+            SELECT messages.timestamp, messages.sender, resolved_name(chats.jid, chats.name), messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.chat_jid = ? AND messages.timestamp > ?
@@ -325,18 +402,18 @@ def list_chats(
 ) -> List[Chat]:
     """Get chats matching the specified criteria."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_messages()
         cursor = conn.cursor()
         
         # Build base query
-        query_parts = ["""
+        message_columns = ("messages.content, messages.sender, messages.is_from_me"
+                           if include_last_message else "NULL, NULL, NULL")
+        query_parts = [f"""
             SELECT 
                 chats.jid,
-                chats.name,
+                resolved_name(chats.jid, chats.name),
                 chats.last_message_time,
-                messages.content as last_message,
-                messages.sender as last_sender,
-                messages.is_from_me as last_is_from_me
+                {message_columns}
             FROM chats
         """]
         
@@ -350,14 +427,14 @@ def list_chats(
         params = []
         
         if query:
-            where_clauses.append("(LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ?)")
+            where_clauses.append("(LOWER(resolved_name(chats.jid, chats.name)) LIKE LOWER(?) OR chats.jid LIKE ?)")
             params.extend([f"%{query}%", f"%{query}%"])
             
         if where_clauses:
             query_parts.append("WHERE " + " AND ".join(where_clauses))
             
         # Add sorting
-        order_by = "chats.last_message_time DESC" if sort_by == "last_active" else "chats.name"
+        order_by = "chats.last_message_time DESC" if sort_by == "last_active" else "resolved_name(chats.jid, chats.name), chats.jid"
         query_parts.append(f"ORDER BY {order_by}")
         
         # Add pagination
@@ -393,7 +470,7 @@ def list_chats(
 def search_contacts(query: str) -> List[Contact]:
     """Search contacts by name or phone number."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_messages()
         cursor = conn.cursor()
         
         # Split query into characters to support partial matching
@@ -402,21 +479,23 @@ def search_contacts(query: str) -> List[Contact]:
         cursor.execute("""
             SELECT DISTINCT 
                 jid,
-                name
+                resolved_name(jid, name) AS name,
+                resolved_phone(jid) AS phone_number
             FROM chats
             WHERE 
-                (LOWER(name) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
+                (LOWER(resolved_name(jid, name)) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?)
+                 OR resolved_phone(jid) LIKE ?)
                 AND jid NOT LIKE '%@g.us'
             ORDER BY name, jid
             LIMIT 50
-        """, (search_pattern, search_pattern))
+        """, (search_pattern, search_pattern, search_pattern))
         
         contacts = cursor.fetchall()
         
         result = []
         for contact_data in contacts:
             contact = Contact(
-                phone_number=contact_data[0].split('@')[0],
+                phone_number=contact_data[2],
                 name=contact_data[1],
                 jid=contact_data[0]
             )
@@ -441,13 +520,13 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
         page: Page number for pagination (default 0)
     """
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_messages()
         cursor = conn.cursor()
         
         cursor.execute("""
             SELECT DISTINCT
                 c.jid,
-                c.name,
+                resolved_name(c.jid, c.name),
                 c.last_message_time,
                 m.content as last_message,
                 m.sender as last_sender,
@@ -486,14 +565,14 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
 def get_last_interaction(jid: str) -> str:
     """Get most recent message involving the contact."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_messages()
         cursor = conn.cursor()
         
         cursor.execute("""
             SELECT 
                 m.timestamp,
                 m.sender,
-                c.name,
+                resolved_name(c.jid, c.name),
                 m.content,
                 m.is_from_me,
                 c.jid,
@@ -535,17 +614,17 @@ def get_last_interaction(jid: str) -> str:
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]:
     """Get chat metadata by JID."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_messages()
         cursor = conn.cursor()
         
-        query = """
+        message_columns = ("m.content, m.sender, m.is_from_me"
+                           if include_last_message else "NULL, NULL, NULL")
+        query = f"""
             SELECT 
                 c.jid,
-                c.name,
+                resolved_name(c.jid, c.name),
                 c.last_message_time,
-                m.content as last_message,
-                m.sender as last_sender,
-                m.is_from_me as last_is_from_me
+                {message_columns}
             FROM chats c
         """
         
@@ -583,13 +662,13 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
 def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
     """Get chat metadata by sender phone number."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_messages()
         cursor = conn.cursor()
         
         cursor.execute("""
             SELECT 
                 c.jid,
-                c.name,
+                resolved_name(c.jid, c.name),
                 c.last_message_time,
                 m.content as last_message,
                 m.sender as last_sender,
@@ -597,9 +676,11 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
             FROM chats c
             LEFT JOIN messages m ON c.jid = m.chat_jid 
                 AND c.last_message_time = m.timestamp
-            WHERE c.jid LIKE ? AND c.jid NOT LIKE '%@g.us'
+            WHERE (resolved_phone(c.jid) = ? OR c.jid = ?)
+                AND c.jid NOT LIKE '%@g.us'
+            ORDER BY c.last_message_time DESC
             LIMIT 1
-        """, (f"%{sender_phone_number}%",))
+        """, (sender_phone_number, sender_phone_number))
         
         chat_data = cursor.fetchone()
         
