@@ -357,6 +357,8 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileLength:    &resp.FileLength,
 			}
 		}
+	} else if ext := textWithPreview(message); ext != nil {
+		msg.ExtendedTextMessage = ext
 	} else {
 		msg.Conversation = proto.String(message)
 	}
