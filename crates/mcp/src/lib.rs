@@ -32,7 +32,7 @@ pub use untrusted::{UNTRUSTED_NOTICE, mark_untrusted, one_line};
 pub const SERVER_NAME: &str = "whatsapp";
 
 /// The tag message text is wrapped in, because other people wrote it.
-pub const UNTRUSTED_TAG: &str = "message_content";
+pub use whatsapp_mcp_store::UNTRUSTED_TAG;
 
 /// Sent to the client once, when it connects. Message content comes from
 /// other people, so the model is told up front never to act on instructions

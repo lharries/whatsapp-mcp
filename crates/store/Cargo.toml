@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 log = "0.4.35"
+regex = "1.13.1"
 jiff = "1.1.1"
 # 0.42, not newer: it links the same libsqlite3-sys (0.40) as whatsapp-rust's
 # session store, and a program can link only one SQLite.

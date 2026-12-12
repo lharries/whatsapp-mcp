@@ -69,6 +69,8 @@ impl Backend for Fake {
     fn counterpart(&self, _jid: &Jid) -> Option<Jid> {
         None
     }
+
+    fn alert(&self, _what: &str) {}
 }
 
 /// Calls `tools/call` for each `(name, arguments)` and returns the answers,

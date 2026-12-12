@@ -19,7 +19,7 @@ jobs:
     name: Validate manifests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -44,7 +44,7 @@ jobs:
       # Without the secret (forks, or before it is set) the job is skipped.
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         if: env.ANTHROPIC_API_KEY != ''
       - uses: actions/setup-node@v6
         if: env.ANTHROPIC_API_KEY != ''
@@ -81,7 +81,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Downloads, checks and runs the pinned binary
         run: |

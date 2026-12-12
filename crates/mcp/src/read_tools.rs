@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use whatsapp_mcp_store::{
     Chat, ChatActivity, Contact, Db, Key, MEDIA_TYPES, MediaFilter, MediaMessage, Message,
-    MessageContext, MessageFilter, PooledDb, Store, moment_for_sql,
+    MessageContext, MessageFilter, Period, PooledDb, Store, moment_for_sql,
 };
 
 use crate::args::{Args, BadArgument, check_non_negative};
@@ -32,6 +32,7 @@ pub fn call(store: &Store, name: &str, args: &Args<'_>) -> Option<Result<Output,
         "get_message_context" => get_message_context(store, args),
         "list_media" => list_media(store, args),
         "list_recent_activity" => list_recent_activity(store, args),
+        "get_activity_report" => get_activity_report(store, args),
         _ => return None,
     })
 }
@@ -240,6 +241,37 @@ fn list_recent_activity(store: &Store, args: &Args<'_>) -> Result<Output, ToolEr
     let chats = checked(open(store)?.recent_activity(&after, limit, page, cursor.as_ref()))?;
     let next = next_cursor("list_recent_activity", chats.next.as_ref());
     Output::list(chats.items.into_iter().map(mark_activity)).map(|o| o.with_next_cursor(next))
+}
+
+/// Messages sent and received, and what the MCP server had the bridge do,
+/// in total, per period and per chat (#141).
+fn get_activity_report(store: &Store, args: &Args<'_>) -> Result<Output, ToolError> {
+    let after = args.string("after")?;
+    let before = args.opt_string("before")?;
+    let period = args.string_or("period", "day")?;
+    let top_chats = args.int_or("top_chats", 10)?;
+    check_non_negative(&[("top_chats", top_chats)])?;
+    let period = Period::parse(&period).ok_or_else(|| {
+        ToolError(format!(
+            "period must be hour, day or week, not {}",
+            one_line(&period)
+        ))
+    })?;
+    let after = moment_for_sql(&after, "after").map_err(|e| ToolError(e.to_string()))?;
+    let before = non_empty(before)
+        .map(|v| moment_for_sql(&v, "before"))
+        .transpose()
+        .map_err(|e| ToolError(e.to_string()))?;
+    let mut report = checked(open(store)?.activity_report(
+        &after,
+        before.as_deref(),
+        period,
+        top_chats as usize,
+    ))?;
+    for chat in &mut report.chats {
+        chat.name = chat.name.as_deref().map(one_line);
+    }
+    Output::object(&report)
 }
 
 /// Context windows, one per match, as the messages to show: windows in the

@@ -53,6 +53,7 @@ pub enum Setting {
     FullControl,
     ReadOnly,
     LogContent,
+    AlertToSelf,
     PairPhone,
     LogOutput,
     LogFormat,
@@ -60,7 +61,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 12] = [
+    pub const ALL: [Setting; 13] = [
         Setting::BridgeToken,
         Setting::BridgeAddress,
         Setting::StoreDir,
@@ -69,6 +70,7 @@ impl Setting {
         Setting::FullControl,
         Setting::ReadOnly,
         Setting::LogContent,
+        Setting::AlertToSelf,
         Setting::PairPhone,
         Setting::LogOutput,
         Setting::LogFormat,
@@ -86,6 +88,7 @@ impl Setting {
             Setting::FullControl => "full_control",
             Setting::ReadOnly => "read_only",
             Setting::LogContent => "log_content",
+            Setting::AlertToSelf => "alert_to_self",
             Setting::PairPhone => "pair_phone",
             Setting::LogOutput => "log_output",
             Setting::LogFormat => "log_format",
@@ -104,6 +107,7 @@ impl Setting {
             Setting::FullControl => "WHATSAPP_FULL_CONTROL",
             Setting::ReadOnly => "WHATSAPP_MCP_READ_ONLY",
             Setting::LogContent => "WHATSAPP_LOG_CONTENT",
+            Setting::AlertToSelf => "WHATSAPP_ALERT_TO_SELF",
             Setting::PairPhone => "WHATSAPP_PAIR_PHONE",
             Setting::LogOutput => "WHATSAPP_LOG_OUTPUT",
             Setting::LogFormat => "WHATSAPP_LOG_FORMAT",
@@ -366,6 +370,13 @@ impl Config {
     /// Whether the bridge writes message content to its logs.
     pub fn log_content(&self) -> bool {
         self.get(Setting::LogContent).is_some_and(flag)
+    }
+
+    /// Whether the bridge also sends each security alert to my own number on
+    /// WhatsApp (#122). Off by default; it is on even with full control off,
+    /// because it sends only to me.
+    pub fn alert_to_self(&self) -> bool {
+        self.get(Setting::AlertToSelf).is_some_and(flag)
     }
 
     /// The phone number to link the bridge with a pairing code.
