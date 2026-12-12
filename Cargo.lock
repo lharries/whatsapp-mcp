@@ -2487,7 +2487,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-mcp"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "clap",
  "log",
@@ -2503,7 +2503,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-mcp-bridge"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -2525,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-mcp-config"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2535,7 +2535,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-mcp-logging"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "env_filter",
  "jiff",
@@ -2548,7 +2548,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-mcp-server"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "log",
  "regex",
@@ -2564,7 +2564,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-mcp-store"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "jiff",
  "log",
