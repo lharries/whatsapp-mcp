@@ -13,6 +13,7 @@ use crate::Result;
 const TABLES_SQL: &str = include_str!("schema/tables.sql");
 const FTS_SQL: &str = include_str!("schema/fts.sql");
 const NAMES_SQL: &str = include_str!("schema/names.sql");
+const ACTIONS_SQL: &str = include_str!("schema/actions.sql");
 
 /// A message to store. Text fields are empty, not absent, when there is
 /// nothing.
@@ -299,6 +300,22 @@ impl Writer {
         Ok(())
     }
 
+    /// Records a successful send, reaction, edit or delete through the
+    /// bridge's API (#141): `action` is `send`, `react`, `edit` or `delete`.
+    pub fn store_action(
+        &self,
+        action: &str,
+        chat_jid: &str,
+        message_id: &str,
+        at: &ZonedDateTime,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO bridge_actions (time, action, chat_jid, message_id) VALUES (?, ?, ?, ?)",
+            params![stored_time(at), action, chat_jid, message_id],
+        )?;
+        Ok(())
+    }
+
     /// Stores that a LID belongs to a phone number. A number maps to one
     /// LID: a newer mapping for the same number replaces the older one.
     pub fn store_lid_mapping(&self, lid: &str, pn: &str) -> Result<()> {
@@ -348,6 +365,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         conn.pragma_update(None, "user_version", FTS_CLEAN)?;
     }
     conn.execute_batch(NAMES_SQL)?;
+    conn.execute_batch(ACTIONS_SQL)?;
     Ok(())
 }
 

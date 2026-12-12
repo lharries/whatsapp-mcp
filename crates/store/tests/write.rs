@@ -61,7 +61,15 @@ fn schema_is_the_go_bridges_plus_the_names_tables() {
         .iter()
         .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
         .collect();
-    assert_eq!(extra, ["CREATE TABLE contacts", "CREATE TABLE lid_map"]);
+    assert_eq!(
+        extra,
+        [
+            "CREATE TABLE contacts",
+            "CREATE TABLE lid_map",
+            "CREATE TABLE bridge_actions",
+            "CREATE INDEX idx_bridge_actions_moment",
+        ]
+    );
 }
 
 #[test]
@@ -135,6 +143,7 @@ fn old_time_indexes_are_replaced() {
     assert_eq!(
         names,
         [
+            "idx_bridge_actions_moment",
             "idx_chats_last_message_moment",
             "idx_messages_chat_moment",
             "idx_messages_moment",
