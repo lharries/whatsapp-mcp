@@ -59,6 +59,13 @@ full_control: no
 # WHATSAPP_LOG_CONTENT
 log_content: no
 
+# Also send each security alert (a message with the <message_content> tag, or
+# a send the bridge refused) as a WhatsApp message to your own number. The
+# alert is always logged, with "security:" in front. Works with full_control
+# off: it only sends to you. yes / no.
+# WHATSAPP_ALERT_TO_SELF
+alert_to_self: no
+
 # Link a new bridge with a pairing code for this phone number instead of a QR
 # code. Only used when the bridge is not linked yet.
 # WHATSAPP_PAIR_PHONE

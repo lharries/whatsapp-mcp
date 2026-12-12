@@ -118,6 +118,9 @@ pub trait Backend: Send + Sync + 'static {
     /// The other ID of a contact: its LID for a phone-number JID, its phone
     /// number for a LID, when known.
     fn counterpart(&self, jid: &Jid) -> Option<Jid>;
+    /// Reports a sign of prompt injection: logged with a `security:`
+    /// marker, and sent to my own number with `alert_to_self` (#122).
+    fn alert(&self, what: &str);
 }
 
 /// The API's settings and its backend.
@@ -178,6 +181,10 @@ impl<B: Backend> Api<B> {
         let only_reads = matches!(path.as_str(), "/api/download" | "/api/group");
         if !self.full_control && !only_reads {
             log::warning("Refused to send: full_control is off");
+            // The MCP server has no send tools then: something else asked.
+            self.backend.alert(&format!(
+                "refused {path}: full_control is off, yet something asked the bridge to send"
+            ));
             return json(
                 StatusCode::FORBIDDEN,
                 &Status {
@@ -226,7 +233,7 @@ impl<B: Backend> Api<B> {
         let Ok(recipient) = Jid::parse_recipient(&request.recipient) else {
             return text(StatusCode::BAD_REQUEST, "Invalid recipient");
         };
-        if let Some(refusal) = self.refuse_if_not_allowed(&recipient) {
+        if let Some(refusal) = self.refuse_if_not_allowed(&recipient, "send") {
             return refusal;
         }
         let (success, message, message_id) = self.backend.send(request).await;
@@ -276,7 +283,7 @@ impl<B: Backend> Api<B> {
         let Ok(chat) = Jid::parse(&chat_jid) else {
             return text(StatusCode::BAD_REQUEST, "Invalid chat_jid");
         };
-        if let Some(refusal) = self.refuse_if_not_allowed(&chat) {
+        if let Some(refusal) = self.refuse_if_not_allowed(&chat, "react") {
             return refusal;
         }
         let (success, message) = self.backend.react(message_id, chat_jid, emoji).await;
@@ -319,7 +326,7 @@ impl<B: Backend> Api<B> {
         let Ok(chat) = Jid::parse(&chat_jid) else {
             return text(StatusCode::BAD_REQUEST, "Invalid chat_jid");
         };
-        if let Some(refusal) = self.refuse_if_not_allowed(&chat) {
+        if let Some(refusal) = self.refuse_if_not_allowed(&chat, "edit") {
             return refusal;
         }
         let (success, message) = self.backend.edit(message_id, chat_jid, message).await;
@@ -353,7 +360,7 @@ impl<B: Backend> Api<B> {
         let Ok(chat) = Jid::parse(&chat_jid) else {
             return text(StatusCode::BAD_REQUEST, "Invalid chat_jid");
         };
-        if let Some(refusal) = self.refuse_if_not_allowed(&chat) {
+        if let Some(refusal) = self.refuse_if_not_allowed(&chat, "delete") {
             return refusal;
         }
         let (success, message) = self.backend.delete(message_id, chat_jid).await;
@@ -445,11 +452,14 @@ impl<B: Backend> Api<B> {
     }
 
     /// A 403 answer when the chat is not in the send allowlist.
-    fn refuse_if_not_allowed(&self, chat: &Jid) -> Option<Answer> {
+    fn refuse_if_not_allowed(&self, chat: &Jid, action: &str) -> Option<Answer> {
         if allows(self.allowlist.as_ref(), self.backend.as_ref(), chat) {
             return None;
         }
         log::warning("Refused to send: chat is not in send_allowlist (WHATSAPP_SEND_ALLOWLIST)");
+        self.backend.alert(&format!(
+            "refused to {action} in chat {chat}: it is not in send_allowlist"
+        ));
         Some(json(
             StatusCode::FORBIDDEN,
             &Status {

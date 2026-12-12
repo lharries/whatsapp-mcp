@@ -2568,6 +2568,7 @@ version = "1.4.0"
 dependencies = [
  "jiff",
  "log",
+ "regex",
  "rusqlite",
  "serde",
  "tempfile",

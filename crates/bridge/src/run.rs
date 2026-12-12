@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use whatsapp_mcp_config::{Config, SendAllowlist, Setting};
 use whatsapp_mcp_store::{
-    ContactNames, NewMessage, Writer, ensure_private_dir, ensure_private_file,
+    ContactNames, NewMessage, TAG_IN_TEXT, UNTRUSTED_TAG, Writer, ensure_private_dir,
+    ensure_private_file,
 };
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
@@ -52,6 +53,7 @@ struct Settings {
     full_control: bool,
     allowlist: Option<SendAllowlist>,
     log_content: bool,
+    alert_to_self: bool,
     pair_phone: Option<String>,
     media_dir: Option<String>,
     /// Where the local API listens (`bridge_address`).
@@ -71,6 +73,7 @@ impl Settings {
             full_control: config.full_control(),
             allowlist,
             log_content: config.log_content(),
+            alert_to_self: config.alert_to_self(),
             pair_phone,
             media_dir: config.media_dir().map(str::to_string),
             address: config.bridge_address().map_err(|e| e.to_string())?,
@@ -158,7 +161,11 @@ pub async fn run(config: &Config, options: Options) -> Result<(), String> {
     ensure_private_dir(&store).map_err(|e| format!("Failed to create store directory: {e}"))?;
     let writer =
         Writer::open(&store).map_err(|e| format!("Failed to initialize message store: {e}"))?;
-    let shared = Arc::new(Shared::new(writer, settings.log_content));
+    let shared = Arc::new(Shared::new(
+        writer,
+        settings.log_content,
+        settings.alert_to_self,
+    ));
 
     // Bind before connecting: a second bridge (or an old Go bridge) on the
     // port is found before this one links or stores anything.
@@ -300,6 +307,7 @@ pub fn startup_lines(config: &Config, store: &Path, source: &str) -> Vec<String>
         Setting::FullControl,
         Setting::SendAllowlist,
         Setting::LogContent,
+        Setting::AlertToSelf,
         Setting::PairPhone,
         Setting::LogOutput,
         Setting::LogFormat,
@@ -423,6 +431,8 @@ impl Waiting {
 pub(crate) struct Shared {
     writer: Mutex<Writer>,
     pub(crate) log_content: bool,
+    /// Send each security alert to my own number too (`alert_to_self`).
+    alert_to_self: bool,
     /// Set by the event worker on connecting and disconnecting.
     connected: AtomicBool,
     /// When the bridge last connected or stored a history sync chunk.
@@ -432,10 +442,11 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    fn new(writer: Writer, log_content: bool) -> Shared {
+    fn new(writer: Writer, log_content: bool, alert_to_self: bool) -> Shared {
         Shared {
             writer: Mutex::new(writer),
             log_content,
+            alert_to_self,
             connected: AtomicBool::new(false),
             last_activity: Mutex::new(None),
             history_done: AtomicBool::new(false),
@@ -472,13 +483,16 @@ impl Shared {
 
 /// What handling events needs to ask the WhatsApp client, so the handling
 /// is tested with a fake (issue #82). The live client is [`Arc<Client>`].
-trait Lookups: Send + Sync {
+pub(crate) trait Lookups: Send + Sync {
     /// The LID and phone number for a contact, from the library's own map.
     fn lid_pn(&self, jid: &Jid) -> impl Future<Output = Option<(String, String)>> + Send;
     /// A group's subject, asked from WhatsApp.
     fn group_subject(&self, chat_jid: &str) -> impl Future<Output = Option<String>> + Send;
     /// This account's own phone number (the user part), when linked.
     fn own_user(&self) -> String;
+    /// Sends a text to my own number, without waiting for it: a security
+    /// alert must not hold up the events or the API.
+    fn send_to_self(&self, text: String);
 }
 
 impl Lookups for Arc<Client> {
@@ -497,6 +511,38 @@ impl Lookups for Arc<Client> {
 
     fn own_user(&self) -> String {
         self.pn().map(|pn| pn.user.to_string()).unwrap_or_default()
+    }
+
+    fn send_to_self(&self, text: String) {
+        let Some(me) = self.pn() else {
+            log::warning("Cannot send the security alert to myself: not linked");
+            return;
+        };
+        let client = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut msg = wa::Message::default();
+            msg.conversation = Some(text);
+            if let Err(e) = client
+                .send(whatsapp_rust::SendRequest::new(&me.to_non_ad(), msg))
+                .await
+            {
+                log::warning(&format!(
+                    "Failed to send the security alert to myself: {}",
+                    log::clean(&e.to_string())
+                ));
+            }
+        });
+    }
+}
+
+/// Reports a sign of prompt injection (#122): a warning with a fixed
+/// `security:` marker, so logs can be filtered and routed on it, and with
+/// `alert_to_self` a WhatsApp message to my own number. `what` names IDs
+/// only, never message content.
+pub(crate) fn security_alert(shared: &Shared, client: &impl Lookups, what: &str) {
+    log::warning(&format!("security: {}", log::clean(what)));
+    if shared.alert_to_self {
+        client.send_to_self(format!("whatsapp-mcp security alert: {what}"));
     }
 }
 
@@ -677,6 +723,27 @@ async fn store_live(shared: &Shared, client: &impl Lookups, info: &MessageInfo, 
         ),
         (true, false) => format!("{direction} message stored"),
     });
+    // Nobody types the wrapper tag by accident: it is an attempt to break
+    // out of the data the MCP server marks message text as.
+    if !source.is_from_me && TAG_IN_TEXT.is_match(&row.content) {
+        // The JID, not the push name: the sender chooses that, so it could
+        // say anything. A LID means nothing to a person: add the number.
+        let mut from = source.sender.to_non_ad_string();
+        if let Some(pn) = text_jid(&source.sender.to_non_ad())
+            .filter(|jid| jid.server == "lid")
+            .and_then(|jid| receive::counterpart(&writer, &jid).ok().flatten())
+        {
+            from = format!("{from} ({pn})");
+        }
+        security_alert(
+            shared,
+            client,
+            &format!(
+                "possible prompt injection: message {} from {from} in chat {chat_jid} contains the {UNTRUSTED_TAG} tag",
+                info.id
+            ),
+        );
+    }
 }
 
 /// Records which LID belongs to which phone number, from the message's
@@ -942,7 +1009,7 @@ mod tests {
             format!("whatsapp-mcp {} bridge", env!("CARGO_PKG_VERSION"))
         );
         assert_eq!(
-            &lines[1..12],
+            &lines[1..13],
             [
                 "Configuration file: none",
                 "  bridge_token: set (from WHATSAPP_BRIDGE_TOKEN)",
@@ -951,6 +1018,7 @@ mod tests {
                 "  full_control: off (read-only: nothing is sent) (default)",
                 "  send_allowlist: 1 chat (from WHATSAPP_SEND_ALLOWLIST)",
                 "  log_content: off (default)",
+                "  alert_to_self: off (default)",
                 "  pair_phone: set (from WHATSAPP_PAIR_PHONE)",
                 "  log_output: stderr (default)",
                 "  log_format: text (default)",

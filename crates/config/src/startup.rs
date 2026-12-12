@@ -86,6 +86,7 @@ impl Config {
             .into(),
             Setting::ReadOnly => on_off(!self.full_control()),
             Setting::LogContent => on_off(self.log_content()),
+            Setting::AlertToSelf => on_off(self.alert_to_self()),
             Setting::StoreDir => match self.store_dir() {
                 Ok(Some(dir)) => clean(&dir.display().to_string()),
                 Ok(None) => "not set".into(),

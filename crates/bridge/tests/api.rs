@@ -23,6 +23,8 @@ struct Fake {
     fail: bool,
     /// LID user <-> phone number.
     lids: HashMap<String, String>,
+    /// The security alerts raised.
+    alerts: Mutex<Vec<String>>,
 }
 
 impl Backend for Fake {
@@ -125,6 +127,10 @@ impl Backend for Fake {
                 .map(|(lid, _)| Jid::new(lid.clone(), "lid")),
             _ => None,
         }
+    }
+
+    fn alert(&self, what: &str) {
+        self.alerts.lock().unwrap().push(what.to_string());
     }
 }
 
@@ -640,6 +646,14 @@ async fn without_full_control_nothing_is_sent() {
         );
     }
     assert!(a.backend.calls.lock().unwrap().is_empty());
+    // Each refusal is a security alert: the MCP server has no send tools
+    // without full control, so something else asked (#122).
+    assert_eq!(
+        *a.backend.alerts.lock().unwrap(),
+        ["/api/send", "/api/react", "/api/edit", "/api/delete"].map(|p| format!(
+            "refused {p}: full_control is off, yet something asked the bridge to send"
+        ))
+    );
     let r = post(
         &a,
         "/api/download",
@@ -717,6 +731,17 @@ async fn unlisted_chats_are_refused_before_sending() {
         );
     }
     assert!(a.backend.calls.lock().unwrap().is_empty());
+    // Each refusal is a security alert, with the action and chat (#122).
+    assert_eq!(
+        *a.backend.alerts.lock().unwrap(),
+        [
+            "refused to send in chat 31699999999@s.whatsapp.net: it is not in send_allowlist",
+            "refused to send in chat 120363000000000000@g.us: it is not in send_allowlist",
+            "refused to react in chat 31699999999@s.whatsapp.net: it is not in send_allowlist",
+            "refused to edit in chat 31699999999@s.whatsapp.net: it is not in send_allowlist",
+            "refused to delete in chat 120363000000000000@g.us: it is not in send_allowlist",
+        ]
+    );
     assert_eq!(
         post(
             &a,

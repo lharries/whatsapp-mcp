@@ -180,6 +180,7 @@ The bridge and the MCP server read their settings from environment variables, or
 | `send_allowlist` | `WHATSAPP_SEND_ALLOWLIST` | bridge | Chats the bridge may send to; a YAML list in the file. See [Control whom the bridge is allowed to send to](#control-whom-the-bridge-is-allowed-to-send-to). |
 | `full_control` | `WHATSAPP_FULL_CONTROL` | both | Allow sending; off by default. See [Full control (sending)](#full-control-sending). Replaces `read_only` (`WHATSAPP_MCP_READ_ONLY`), which still works until 2.0. |
 | `log_content` | `WHATSAPP_LOG_CONTENT` | bridge | Write message content to the logs. See [Logs](#logs). |
+| `alert_to_self` | `WHATSAPP_ALERT_TO_SELF` | bridge | Also send each security alert to your own number on WhatsApp; off by default. See [Alerts on injection attempts](#alerts-on-injection-attempts). |
 | `pair_phone` | `WHATSAPP_PAIR_PHONE` | bridge | Link with a pairing code instead of a QR code. |
 | `log_output` | `WHATSAPP_LOG_OUTPUT` | `whatsapp-mcp` | Where log lines go: `stderr` (default), `stdout` (not for `serve`), `syslog`, or a file. See [Logs](#logs). |
 | `log_format` | `WHATSAPP_LOG_FORMAT` | `whatsapp-mcp` | `text` (default) or `json`. |
@@ -256,6 +257,23 @@ export WHATSAPP_SEND_ALLOWLIST="31612345678, 31687654321, 120363000000000000@g.u
 - A contact is allowed whether WhatsApp addresses them by phone number or by LID.
 - Reading is not limited: Claude can still read all chats.
 - If an entry cannot be read, the bridge refuses to start, so a typo does not silently allow or block the wrong chats. Not set or empty means no limit.
+
+### Alerts on injection attempts
+
+The bridge raises a security alert on two signs that someone is trying a prompt injection, or that one got through:
+
+- **A message from someone else contains the `<message_content>` tag**, opening or closing. Nobody types that by accident: it is an attempt to break out of the wrapper that marks message text as data. Only live messages are checked, not the history sync, so linking does not alert on old messages.
+- **The bridge refuses to send, react, edit or delete**: the chat is not in `send_allowlist`, or full control is off. With full control off the MCP server has no send tools, so the request came from something else.
+
+Each alert is a warning in the bridge's [log](#logs), starting with `security:`, with the message ID, the sender, the chat or the action, never the message text. The sender is shown by JID, with the phone number when WhatsApp hides it behind a LID; never by the name they chose, which they could set to anything:
+
+```
+2026-12-12T10:15:02.120+01:00 WARN  bridge: security: possible prompt injection: message 3EB0C1D2E3F4 from 200000000000002@lid (31612345678@s.whatsapp.net) in chat 120363000000000000@g.us contains the message_content tag
+```
+
+Filter on that marker to be told, for example `log stream --predicate 'subsystem == "whatsapp-mcp" AND eventMessage CONTAINS "security:"'` on macOS, or `journalctl -t whatsapp-mcp -f | grep security:` on Linux with `log_output: syslog`.
+
+With `alert_to_self: yes` (`WHATSAPP_ALERT_TO_SELF=1`) the bridge also sends each alert as a WhatsApp message to your own number, so it shows up on your phone. This works with full control off: it only ever sends to you, and is not limited by `send_allowlist`.
 
 ### Logs
 

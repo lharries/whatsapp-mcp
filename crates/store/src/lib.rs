@@ -9,6 +9,7 @@
 mod cache;
 mod names;
 mod time;
+mod untrusted;
 mod write;
 
 use std::cell::Cell;
@@ -24,6 +25,7 @@ use serde::Serialize;
 pub use cache::{NAMES_MAX_AGE, PooledDb};
 pub use names::{Names, NamesSource, names_source, user_part};
 pub use time::{BadMoment, Timestamp, moment_for_sql};
+pub use untrusted::{TAG_IN_TEXT, UNTRUSTED_TAG};
 pub use write::{
     ContactNames, MediaInfo, NewMessage, StoredSender, Writer, ensure_private_dir,
     ensure_private_file, migrate, stored_time,

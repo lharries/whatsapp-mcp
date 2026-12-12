@@ -91,6 +91,10 @@ impl Backend for Live {
             .ok()
             .flatten()
     }
+
+    fn alert(&self, what: &str) {
+        crate::run::security_alert(&self.shared, &self.client, what);
+    }
 }
 
 impl Live {
