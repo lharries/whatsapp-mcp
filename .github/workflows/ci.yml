@@ -29,7 +29,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install the pinned toolchain
         run: rustup toolchain install
@@ -83,7 +83,7 @@ jobs:
     name: Rust dependencies
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # Runs on the runner, not in the cargo-deny container, so it uses the
       # toolchain pinned in rust-toolchain.toml.
@@ -107,7 +107,7 @@ jobs:
       run:
         working-directory: parity
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
