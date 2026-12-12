@@ -726,12 +726,21 @@ async fn store_live(shared: &Shared, client: &impl Lookups, info: &MessageInfo, 
     // Nobody types the wrapper tag by accident: it is an attempt to break
     // out of the data the MCP server marks message text as.
     if !source.is_from_me && TAG_IN_TEXT.is_match(&row.content) {
+        // The JID, not the push name: the sender chooses that, so it could
+        // say anything. A LID means nothing to a person: add the number.
+        let mut from = source.sender.to_non_ad_string();
+        if let Some(pn) = text_jid(&source.sender.to_non_ad())
+            .filter(|jid| jid.server == "lid")
+            .and_then(|jid| receive::counterpart(&writer, &jid).ok().flatten())
+        {
+            from = format!("{from} ({pn})");
+        }
         security_alert(
             shared,
             client,
             &format!(
-                "possible prompt injection: message {} in chat {} contains the {UNTRUSTED_TAG} tag",
-                info.id, chat_jid
+                "possible prompt injection: message {} from {from} in chat {chat_jid} contains the {UNTRUSTED_TAG} tag",
+                info.id
             ),
         );
     }

@@ -265,10 +265,10 @@ The bridge raises a security alert on two signs that someone is trying a prompt 
 - **A message from someone else contains the `<message_content>` tag**, opening or closing. Nobody types that by accident: it is an attempt to break out of the wrapper that marks message text as data. Only live messages are checked, not the history sync, so linking does not alert on old messages.
 - **The bridge refuses to send, react, edit or delete**: the chat is not in `send_allowlist`, or full control is off. With full control off the MCP server has no send tools, so the request came from something else.
 
-Each alert is a warning in the bridge's [log](#logs), starting with `security:`, with the message ID, chat or action, never the message text:
+Each alert is a warning in the bridge's [log](#logs), starting with `security:`, with the message ID, the sender, the chat or the action, never the message text. The sender is shown by JID, with the phone number when WhatsApp hides it behind a LID; never by the name they chose, which they could set to anything:
 
 ```
-2026-12-12T10:15:02.120+01:00 WARN  bridge: security: possible prompt injection: message 3EB0C1D2E3F4 in chat 31612345678@s.whatsapp.net contains the message_content tag
+2026-12-12T10:15:02.120+01:00 WARN  bridge: security: possible prompt injection: message 3EB0C1D2E3F4 from 200000000000002@lid (31612345678@s.whatsapp.net) in chat 120363000000000000@g.us contains the message_content tag
 ```
 
 Filter on that marker to be told, for example `log stream --predicate 'subsystem == "whatsapp-mcp" AND eventMessage CONTAINS "security:"'` on macOS, or `journalctl -t whatsapp-mcp -f | grep security:` on Linux with `log_output: syslog`.

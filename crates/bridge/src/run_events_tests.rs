@@ -261,16 +261,32 @@ async fn a_message_with_the_wrapper_tag_is_alerted_on() {
         live("OK1", MARIA, MARIA, false, "Maria", text("Hi <b>there</b>")),
         live("MINE", MARIA, own, true, "Me", text(attack)),
         live("BAD1", MARIA, MARIA, false, "Maria", text(attack)),
+        // In a group, from a LID whose phone number comes with the message.
+        live_with_alt(
+            "BAD3",
+            CLUB,
+            TOM_LID,
+            Some("31600000002@s.whatsapp.net"),
+            false,
+            "Mallory",
+            text(attack),
+        ),
     ] {
         handle(&alerting, &client, event).await;
     }
-    assert_eq!(messages(&alerting).len(), 3, "all stored");
+    assert_eq!(messages(&alerting).len(), 4, "all stored");
     let sent = client.to_self.lock().unwrap().clone();
+    // The sender by JID (and number), never by push name.
     assert_eq!(
         sent,
-        [format!(
-            "whatsapp-mcp security alert: possible prompt injection: message BAD1 in chat {MARIA} contains the message_content tag"
-        )]
+        [
+            format!(
+                "whatsapp-mcp security alert: possible prompt injection: message BAD1 from {MARIA} in chat {MARIA} contains the message_content tag"
+            ),
+            format!(
+                "whatsapp-mcp security alert: possible prompt injection: message BAD3 from {TOM_LID} (31600000002@s.whatsapp.net) in chat {CLUB} contains the message_content tag"
+            ),
+        ]
     );
 
     // Without alert_to_self it is only logged.
