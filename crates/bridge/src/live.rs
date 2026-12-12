@@ -136,7 +136,7 @@ impl Live {
             .send(WaSendRequest::new(&to, msg))
             .await
             .map_err(|e| format!("Error sending message: {e}"))?;
-        self.store_sent(&recipient, &sent);
+        self.store_sent(&recipient, &sent, "send");
         Ok(sent.message_id.to_string())
     }
 
@@ -205,7 +205,7 @@ impl Live {
             .await
             .map_err(|e| format!("Error sending reaction: {e}"))?;
         // Stored like a received reaction, as "[reaction: 👍]".
-        self.store_sent(&chat_text, &sent);
+        self.store_sent(&chat_text, &sent, "react");
         Ok(())
     }
 
@@ -249,7 +249,7 @@ impl Live {
             .await
             .map_err(|e| format!("Error editing message: {e}"))?;
         // Stored like a received edit, as "[edited] …".
-        self.store_sent(&chat_text, &sent);
+        self.store_sent(&chat_text, &sent, "edit");
         Ok(())
     }
 
@@ -273,7 +273,7 @@ impl Live {
             .await
             .map_err(|e| format!("Error deleting message: {e}"))?;
         // Stored like a received delete, as "[message deleted]".
-        self.store_sent(&chat_text, &sent);
+        self.store_sent(&chat_text, &sent, "delete");
         Ok(())
     }
 
@@ -313,8 +313,9 @@ impl Live {
 
     /// Stores a sent message in the chat that already exists for the
     /// recipient (phone number or LID). The library reports no event for
-    /// messages this client sends.
-    fn store_sent(&self, recipient: &TextJid, sent: &SendResult) {
+    /// messages this client sends. Also records the `action` (`send`,
+    /// `react`, `edit` or `delete`) for the activity report (#141).
+    fn store_sent(&self, recipient: &TextJid, sent: &SendResult, action: &str) {
         let Some(own) = self.client.pn() else {
             return;
         };
@@ -347,6 +348,12 @@ impl Live {
         if let Err(e) = writer.store_message(&row) {
             log::warning(&format!(
                 "Failed to store sent message: {}",
+                log::clean(&e.to_string())
+            ));
+        }
+        if let Err(e) = writer.store_action(action, &chat_jid, sent.message_id.as_str(), &now) {
+            log::warning(&format!(
+                "Failed to record the {action} for the activity report: {}",
                 log::clean(&e.to_string())
             ));
         }

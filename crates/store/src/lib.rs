@@ -8,6 +8,7 @@
 
 mod cache;
 mod names;
+mod report;
 mod time;
 mod untrusted;
 mod write;
@@ -24,6 +25,7 @@ use serde::Serialize;
 
 pub use cache::{NAMES_MAX_AGE, PooledDb};
 pub use names::{Names, NamesSource, names_source, user_part};
+pub use report::{ActivityCounts, ActivityReport, ChatCounts, Period, PeriodActivity};
 pub use time::{BadMoment, Timestamp, moment_for_sql};
 pub use untrusted::{TAG_IN_TEXT, UNTRUSTED_TAG};
 pub use write::{
@@ -224,6 +226,8 @@ struct Schema {
     quoted_message_id: bool,
     /// The FTS5 index exists and is kept up to date.
     fts: bool,
+    /// `bridge_actions` exists (a bridge from 1.4 or older has none).
+    bridge_actions: bool,
 }
 
 impl Db {
@@ -277,6 +281,15 @@ impl Db {
         let schema = Schema {
             quoted_message_id: self.has_quoted_message_id()?,
             fts: self.check_fts()?,
+            bridge_actions: self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bridge_actions'",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some(),
         };
         self.schema.set(Some((version, schema)));
         Ok(schema)
