@@ -30,9 +30,8 @@ Here's an example of what you can do when it's connected to Claude.
 
 This server began as [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp),
 a Go bridge and a Python server, and is now one Rust program with the open upstream
-fixes merged in. [History](docs/history.md) tells how. Use the `main` branch or
-a [release](https://github.com/erwinvaneijk/whatsapp-mcp/releases);
-[Branches](docs/branches.md) explains the other branches.
+fixes and/or issues merged in. [History](docs/history.md) tells how. Use the
+`main` branch or a [release](https://github.com/erwinvaneijk/whatsapp-mcp/releases).
 
 ## Installation
 
@@ -213,26 +212,10 @@ the configuration file, has you link WhatsApp, and installs the bridge as a
 service. See the [plugin's README](plugin/README.md) for what it downloads, runs
 and stores.
 
-### Upgrading to 1.0
-
-From 1.0 the Go bridge is replaced by `whatsapp-mcp bridge`. Your messages and
-configuration stay; you link WhatsApp again once. See [Upgrading to 1.0](docs/upgrading-to-1.0.md).
-
-### Upgrading from the Python MCP server
-
-Before version 0.9, the MCP server was a Python program run with `uv`. From 0.9
-it is `whatsapp-mcp serve`, with the same tools and the same configuration. In
-your MCP client's configuration, replace `"command"` and `"args"` with the ones
-in step 5, keep the `env` block if you have one, and restart the client. Then
-follow [Upgrading to 1.0](docs/upgrading-to-1.0.md) for the bridge.
-
-A few error messages are clearer than in the Python server; see [Behaviour that
-improves](docs/archive/rust-1.0/interface.md#5-behaviour-that-improves-in-10).
-
 ### Windows
 
-**Windows is beta in 1.0.** The Windows build is made and tested in CI, but has
-not been tried with WhatsApp yet. Problems are welcome as
+The Windows build is made and tested in CI, but the first bug reports have come
+in. Therefore we're treating it as out of beta. Problems are welcome as
 [issues](https://github.com/erwinvaneijk/whatsapp-mcp/issues). `log_output:
 syslog` is not available on Windows, and the store folder's permissions work
 differently there; see [Data Storage](#data-storage).
@@ -477,11 +460,9 @@ two commands:
 1. **Bridge** (`whatsapp-mcp bridge`): connects to WhatsApp as a linked device,
   with [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust). It stores every
   message that arrives in `messages.db`, and serves a local API on `127.0.0.1:8080`
-  (or [`bridge_address`](#configuration)) to send and to download media. Before
-  version 1.0 this was a Go program.
+  (or [`bridge_address`](#configuration)) to send and to download media.
 2. **MCP server** (`whatsapp-mcp serve`): the tools your MCP client uses. It reads
-  `messages.db` itself, and asks the bridge to send and to download. Before version
-  0.9 this was a Python server.
+  `messages.db` itself, and asks the bridge to send and to download.
 
 How a request flows:
 
