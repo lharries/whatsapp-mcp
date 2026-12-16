@@ -1517,6 +1517,8 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, liste
 		})
 	}))
 
+	mux.HandleFunc("/api/revoke", soChamadaLocal(port, token, handlerRevogar(client, messageStore)))
+
 	// Handler for downloading media
 	// Estado da ligação com o WhatsApp, para a tela dizer "ponte sem conexão" em vez de "ligada"
 	mux.HandleFunc("/api/status", soChamadaLocal(port, token, func(w http.ResponseWriter, r *http.Request) {
