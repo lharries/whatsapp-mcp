@@ -24,6 +24,16 @@ Here's an example of what you can do when it's connected to Claude.
 - UV (Python package manager), install with `curl -LsSf https://astral.sh/uv/install.sh | sh`
 - FFmpeg (_optional_) - Only needed for audio messages. If you want to send audio files as playable WhatsApp voice messages, they must be in `.ogg` Opus format. With FFmpeg installed, the MCP server will automatically convert non-Opus audio files. Without FFmpeg, you can still send raw audio files using the `send_file` tool.
 
+### Setup check
+
+Run the included setup checker from the repository root before pairing or troubleshooting:
+
+```bash
+python3 whatsapp-mcp-server/doctor.py
+```
+
+On Windows, use `py -3 whatsapp-mcp-server/doctor.py`. It checks Python, Go, CGO and the C compiler, expected project and data paths, standard Claude Desktop/Cursor configuration files, port 8080, and the local bridge health endpoint. It reports actionable failures and warnings without reading chat history or printing configuration values, tokens, or message data. To inspect a non-standard client config, pass `--config PATH`; use `--port PORT` to probe another local bridge port.
+
 ### Steps
 
 1. **Clone this repository**
@@ -168,6 +178,8 @@ By default, just the metadata of the media is stored in the local database. The 
 5. When sending messages, the request flows from Claude through the MCP server to the Go bridge and to WhatsApp
 
 ## Troubleshooting
+
+Run the setup check first. A warning that the bridge is not listening is expected before the bridge is started; a different service on port 8080 is reported as an unrecognized port occupant. The bridge's `GET /api/health` endpoint returns only reachability, connection, and authentication booleans for this check.
 
 - If you encounter permission issues when running uv, you may need to add it to your PATH or use the full path to the executable.
 - Make sure both the Go application and the Python server are running for the integration to work properly.

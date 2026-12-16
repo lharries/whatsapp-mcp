@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -677,6 +678,28 @@ func extractDirectPathFromURL(url string) string {
 
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+	// A small status endpoint lets local setup tools distinguish this bridge from
+	// another service that happens to use the same port. It returns no chat data.
+	http.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
+		remoteIP := net.ParseIP(remoteHost)
+		if err != nil || remoteIP == nil || !remoteIP.IsLoopback() {
+			http.Error(w, "Loopback access required", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]bool{
+			"reachable":     true,
+			"connected":     client.IsConnected(),
+			"authenticated": client.Store.ID != nil,
+		})
+	})
+
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
