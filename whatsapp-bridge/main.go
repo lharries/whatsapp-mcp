@@ -641,7 +641,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(downloader)
+	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -800,14 +800,14 @@ func main() {
 		return
 	}
 
-	container, err := sqlstore.New("sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
 	}
 
 	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice()
+	deviceStore, err := container.GetFirstDevice(context.Background())
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// No device exists, create one
@@ -847,6 +847,13 @@ func main() {
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
+			// Fix up chats stored before LID resolution existed (or before
+			// mappings were known) using what's already in the local store.
+			go refreshContactChatNames(client, messageStore, logger)
+
+		case *events.AppStateSyncComplete:
+			// Contacts (and LID mappings) may have just arrived.
+			refreshContactChatNames(client, messageStore, logger)
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
@@ -927,7 +934,9 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	// First, check if chat already exists in database with a name
 	var existingName string
 	err := messageStore.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
-	if err == nil && existingName != "" {
+	// Reuse the stored name unless it is just the raw ID (e.g. an unresolved
+	// LID), in which case fall through and try to resolve a real name.
+	if err == nil && existingName != "" && existingName != jid.User {
 		// Chat exists with a name, use that
 		logger.Infof("Using existing chat name for %s: %s", chatJID, existingName)
 		return existingName
@@ -973,7 +982,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(jid)
+			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -987,22 +996,136 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		// This is an individual contact
 		logger.Infof("Getting name for contact: %s", chatJID)
 
-		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(jid)
-		if err == nil && contact.FullName != "" {
-			name = contact.FullName
-		} else if sender != "" {
-			// Fallback to sender
-			name = sender
-		} else {
-			// Last fallback to JID
-			name = jid.User
+		var pn types.JID
+		name, pn = resolveContactName(context.Background(), client, jid)
+		if name == "" {
+			// No saved or push name: fall back to the phone number when we
+			// know it (more useful than a LID), otherwise the JID user part.
+			// Note: sender is not used here because for messages we sent it
+			// is our own number, not the chat's.
+			if !pn.IsEmpty() {
+				name = pn.User
+			} else {
+				name = jid.User
+			}
 		}
 
 		logger.Infof("Using contact name: %s", name)
 	}
 
 	return name
+}
+
+// resolveContactName looks up a display name for an individual (non-group) JID.
+//
+// WhatsApp increasingly addresses chats by LID (@lid) instead of phone number,
+// but address-book names are stored against the phone number JID. For a LID
+// we therefore first map it to its phone number via the LID store, then look
+// up the contact by phone number, and finally fall back to whatever is stored
+// against the LID itself (usually just the push name).
+//
+// Returns the name ("" if none was found) and the phone-number JID if known.
+func resolveContactName(ctx context.Context, client *whatsmeow.Client, jid types.JID) (string, types.JID) {
+	var pn types.JID
+	candidates := []types.JID{}
+
+	switch jid.Server {
+	case types.HiddenUserServer:
+		if mapped, err := client.Store.LIDs.GetPNForLID(ctx, jid); err == nil && !mapped.IsEmpty() {
+			pn = mapped
+			candidates = append(candidates, pn)
+		}
+		candidates = append(candidates, jid)
+	case types.DefaultUserServer:
+		pn = jid
+		candidates = append(candidates, jid)
+		if lid, err := client.Store.LIDs.GetLIDForPN(ctx, jid); err == nil && !lid.IsEmpty() {
+			candidates = append(candidates, lid)
+		}
+	default:
+		candidates = append(candidates, jid)
+	}
+
+	// Prefer address-book names over self-chosen push names, across all candidates.
+	contacts := make([]types.ContactInfo, 0, len(candidates))
+	for _, c := range candidates {
+		if info, err := client.Store.Contacts.GetContact(ctx, c); err == nil && info.Found {
+			contacts = append(contacts, info)
+		}
+	}
+	pick := func(get func(types.ContactInfo) string) string {
+		for _, info := range contacts {
+			if v := get(info); v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	for _, get := range []func(types.ContactInfo) string{
+		func(i types.ContactInfo) string { return i.FullName },
+		func(i types.ContactInfo) string { return i.FirstName },
+		func(i types.ContactInfo) string { return i.BusinessName },
+		func(i types.ContactInfo) string { return i.PushName },
+	} {
+		if name := pick(get); name != "" {
+			return name, pn
+		}
+	}
+	return "", pn
+}
+
+// isPlaceholderChatName reports whether a stored chat name is just a fallback
+// identifier (empty, the JID user part, or the phone number) rather than a
+// real name, meaning it should be re-resolved.
+func isPlaceholderChatName(name string, jid, pn types.JID) bool {
+	return name == "" || name == jid.User || (!pn.IsEmpty() && name == pn.User)
+}
+
+// refreshContactChatNames re-resolves names for individual chats whose stored
+// name is only a placeholder (e.g. a raw LID). Safe to call repeatedly; it is
+// run on startup and whenever an app-state (contacts) sync completes.
+func refreshContactChatNames(client *whatsmeow.Client, messageStore *MessageStore, logger waLog.Logger) {
+	ctx := context.Background()
+	rows, err := messageStore.db.Query("SELECT jid, COALESCE(name, '') FROM chats WHERE jid NOT LIKE '%@g.us'")
+	if err != nil {
+		logger.Warnf("Failed to list chats for name refresh: %v", err)
+		return
+	}
+	type chatRow struct{ jid, name string }
+	var chats []chatRow
+	for rows.Next() {
+		var r chatRow
+		if err := rows.Scan(&r.jid, &r.name); err == nil {
+			chats = append(chats, r)
+		}
+	}
+	rows.Close()
+
+	updated := 0
+	for _, c := range chats {
+		jid, err := types.ParseJID(c.jid)
+		if err != nil {
+			continue
+		}
+		name, pn := resolveContactName(ctx, client, jid)
+		if !isPlaceholderChatName(c.name, jid, pn) {
+			continue
+		}
+		if name == "" && !pn.IsEmpty() {
+			name = pn.User
+		}
+		if name == "" || name == c.name {
+			continue
+		}
+		if _, err := messageStore.db.Exec("UPDATE chats SET name = ? WHERE jid = ?", name, c.jid); err != nil {
+			logger.Warnf("Failed to update chat name for %s: %v", c.jid, err)
+			continue
+		}
+		updated++
+	}
+	if updated > 0 {
+		logger.Infof("Refreshed names for %d chats", updated)
+	}
 }
 
 // Handle history sync events
