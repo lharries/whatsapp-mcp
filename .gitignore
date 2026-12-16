@@ -1,3 +1,10 @@
 *.db
 claude_desktop_config.json
 whatsapp.log
+whatsapp.log.anterior
+# Mensagens e mídias baixadas: dados pessoais, nunca no git
+whatsapp-bridge/store/
+whatsapp-bridge/*.exe
+# Escolha pessoal do que o Claude pode enviar
+envio.conf
+__pycache__/

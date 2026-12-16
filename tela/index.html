@@ -1,0 +1,1488 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>MeuWhats</title>
+<style>
+:root {
+  --fundo: #eef1f5; --painel: #ffffff; --painel2: #f6f8fb; --borda: #dde3ea;
+  --texto: #1b2430; --suave: #667385; --acento: #3a6df0; --acento-txt: #ffffff;
+  --sel: #e3ebfd; --hover: #f0f4fa; --bolha: #ffffff; --bolha-mim: #dce8ff;
+  --area: #e7ecf2; --erro: #c62828; --aviso-fundo: #fff4d6; --aviso-txt: #6b4b00;
+  --sombra: 0 1px 2px rgba(0,0,0,.08); --mark: #ffe28a; --autor-l: 38%; --foco: #3a6df0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fundo: #0f141a; --painel: #161c24; --painel2: #1b222c; --borda: #2a333f;
+    --texto: #e4e9f0; --suave: #8b97a8; --acento: #6c93ff; --acento-txt: #0d1320;
+    --sel: #22304a; --hover: #1e2631; --bolha: #1f2733; --bolha-mim: #26395c;
+    --area: #10161d; --erro: #ff6b6b; --aviso-fundo: #3a3016; --aviso-txt: #ffd98a;
+    --sombra: 0 1px 2px rgba(0,0,0,.45); --mark: #7a5d00; --autor-l: 70%; --foco: #8fb0ff;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--fundo); color: var(--texto); overflow: hidden;
+  font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+button { font: inherit; color: inherit; cursor: pointer; }
+button:disabled { cursor: default; opacity: .55; }
+:focus-visible { outline: 2px solid var(--foco); outline-offset: 2px; }
+[hidden] { display: none !important; }
+/* Só monta a tela fora de moldura (o script põe "livre" no body); sem script, nada aparece. */
+body:not(.livre) > .app { display: none !important; }
+.moldura { margin: 40px auto; max-width: 420px; padding: 0 16px; text-align: center; color: var(--suave); }
+.so-leitor {
+  position: absolute !important; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+  overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
+}
+
+.app { display: grid; grid-template-columns: minmax(300px, 380px) 1fr; height: 100vh; height: 100dvh; }
+.esquerda { display: flex; flex-direction: column; min-height: 0; background: var(--painel); border-right: 1px solid var(--borda); }
+.direita { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--area); position: relative; }
+
+/* topo da esquerda */
+.marca { display: flex; align-items: center; gap: 8px; padding: 12px 14px 6px; font-weight: 700; font-size: 17px; }
+.marca .ponto { width: 10px; height: 10px; border-radius: 50%; background: var(--acento); }
+.faixa { margin: 0 10px 6px; padding: 8px 10px; border-radius: 8px; background: var(--aviso-fundo); color: var(--aviso-txt); font-size: 13px; }
+.busca { padding: 6px 10px 8px; border-bottom: 1px solid var(--borda); }
+.busca input {
+  width: 100%; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--borda);
+  background: var(--painel2); color: var(--texto); font: inherit;
+}
+.modos { display: flex; gap: 6px; margin-top: 8px; }
+.modos button {
+  flex: 1; padding: 5px 8px; border-radius: 999px; border: 1px solid var(--borda);
+  background: transparent; font-size: 13px; color: var(--suave);
+}
+.modos button[aria-pressed="true"] { background: var(--acento); border-color: var(--acento); color: var(--acento-txt); }
+
+/* lista de conversas */
+.lista { list-style: none; margin: 0; padding: 0; overflow-y: auto; flex: 1; }
+.lista li { border-bottom: 1px solid var(--borda); }
+.linha {
+  display: flex; gap: 10px; align-items: center; width: 100%; padding: 10px 12px; text-align: left;
+  border: 0; background: transparent;
+}
+.linha:hover { background: var(--hover); }
+.linha.sel { background: var(--sel); }
+.avatar {
+  flex: none; width: 42px; height: 42px; border-radius: 50%; display: grid; place-items: center;
+  color: #fff; font-weight: 600; font-size: 15px; user-select: none;
+}
+/* Fora da agenda (nome de perfil, que a pessoa escolhe): contorno e "~", cor pelo número e não pelo nome. */
+.avatar.nao-salvo { background: transparent; border: 2px dashed currentColor; font-size: 20px; }
+.miolo { flex: 1; min-width: 0; }
+.l1, .l2 { display: flex; gap: 6px; align-items: baseline; }
+.nome { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hora { flex: none; font-size: 12px; color: var(--suave); }
+.previa { flex: 1; min-width: 0; color: var(--suave); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
+.grupo-ico { font-size: 13px; }
+.lista .vazio { padding: 20px; color: var(--suave); text-align: center; border: 0; }
+mark { background: var(--mark); color: inherit; border-radius: 2px; }
+
+/* direita */
+.cabeca {
+  display: flex; align-items: center; gap: 10px; padding: 8px 14px; min-height: 58px;
+  background: var(--painel); border-bottom: 1px solid var(--borda);
+}
+.cabeca .avatar { width: 38px; height: 38px; }
+.cabeca .titulo { min-width: 0; }
+.cabeca .nome { display: block; font-size: 15px; }
+.cabeca .sub { font-size: 12px; color: var(--suave); }
+.icone { border: 0; background: transparent; width: 36px; height: 36px; border-radius: 50%; font-size: 20px; display: grid; place-items: center; }
+.icone:hover { background: var(--hover); }
+#voltar { display: none; }
+.vazio-dir { margin: auto; text-align: center; color: var(--suave); padding: 20px; }
+.vazio-dir strong { display: block; font-size: 22px; color: var(--texto); margin-bottom: 6px; }
+
+.msgs { flex: 1; overflow-y: auto; overflow-anchor: none; padding: 10px 6% 14px; }
+.topo { text-align: center; font-size: 12px; color: var(--suave); padding: 6px; min-height: 26px; }
+.dia { text-align: center; margin: 12px 0 8px; }
+.dia span { display: inline-block; padding: 4px 10px; border-radius: 8px; background: var(--painel); color: var(--suave); font-size: 12px; box-shadow: var(--sombra); }
+.msg { display: flex; margin: 2px 0; }
+.msg.mim { justify-content: flex-end; }
+.bolha {
+  max-width: min(72%, 560px); padding: 6px 9px 4px; border-radius: 10px; background: var(--bolha);
+  box-shadow: var(--sombra); overflow-wrap: anywhere; transition: box-shadow .3s;
+}
+.msg.mim .bolha { background: var(--bolha-mim); }
+.msg.destaque .bolha { box-shadow: 0 0 0 3px var(--acento); }
+.msg.pendente .bolha { opacity: .65; }
+.autor { font-size: 12.5px; font-weight: 600; margin-bottom: 2px; color: hsl(var(--h, 210) 60% var(--autor-l)); }
+.autor-tel { margin-left: 6px; font-size: 11.5px; font-weight: 400; color: var(--suave); }
+.texto { white-space: pre-wrap; }
+.texto a { color: var(--acento); }
+.semtexto { color: var(--suave); font-style: italic; }
+.rodape { float: right; margin: 6px 0 0 10px; font-size: 11px; color: var(--suave); line-height: 1; }
+.rodape::after { content: ""; display: block; clear: both; }
+.marca-msg { margin-right: 5px; font-style: italic; }
+.bolha.apagada .texto { color: var(--suave); }
+.reacoes { clear: both; display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0 2px; }
+.reacao { font-size: 12px; padding: 1px 7px; border-radius: 999px; background: var(--painel2); border: 1px solid var(--borda); }
+.midia { margin: 2px 0 4px; }
+.midia img { display: block; max-width: min(300px, 100%); max-height: 300px; border-radius: 6px; cursor: zoom-in; }
+.midia video { display: block; max-width: min(320px, 100%); max-height: 320px; border-radius: 6px; }
+/* largura fixa: com só "%" o balão (que encolhe ao conteúdo) espremia o player num círculo */
+.midia audio { display: block; width: 300px; max-width: 100%; height: 40px; }
+.midia video { width: 320px; }
+.foto-espera { width: 220px; max-width: 100%; height: 160px; border-radius: 6px; background: var(--painel2); display: grid; place-items: center; color: var(--suave); font-size: 12px; text-align: center; padding: 8px; }
+.botao-midia { border: 1px solid var(--borda); background: var(--painel2); border-radius: 8px; padding: 6px 10px; }
+.doc { color: var(--acento); }
+.erro-midia { display: block; font-size: 12px; color: var(--erro); margin-top: 2px; }
+.mini { border: 0; background: none; color: var(--acento); font-size: 12px; padding: 0 0 0 4px; text-decoration: underline; }
+
+.novas {
+  position: absolute; left: 50%; transform: translateX(-50%); bottom: 96px; z-index: 2;
+  border: 0; border-radius: 999px; padding: 7px 14px; background: var(--acento); color: var(--acento-txt);
+  box-shadow: 0 2px 8px rgba(0,0,0,.25); font-weight: 600;
+}
+.compor { background: var(--painel); border-top: 1px solid var(--borda); padding: 6px 12px 10px; }
+.compor .erro { color: var(--erro); font-size: 12.5px; min-height: 0; padding: 2px 4px; }
+.compor .nota { color: var(--suave); font-size: 12.5px; padding: 2px 4px; }
+.compor .caixa { display: flex; gap: 8px; align-items: flex-end; }
+.compor textarea {
+  flex: 1; resize: none; max-height: 160px; min-height: 40px; padding: 9px 12px; border-radius: 10px;
+  border: 1px solid var(--borda); background: var(--painel2); color: var(--texto); font: inherit; line-height: 1.4;
+}
+.enviar { flex: none; width: 44px; height: 40px; border: 0; border-radius: 10px; background: var(--acento); color: var(--acento-txt); font-size: 18px; }
+
+.aviso {
+  position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 20; max-width: 90vw;
+  padding: 7px 14px; border-radius: 8px; background: var(--texto); color: var(--painel); font-size: 13px; box-shadow: 0 2px 10px rgba(0,0,0,.3);
+}
+.luz { position: fixed; inset: 0; z-index: 30; background: rgba(0,0,0,.88); display: grid; place-items: center; }
+.luz img { max-width: 94vw; max-height: 90vh; object-fit: contain; }
+.luz .fechar { position: absolute; top: 12px; right: 12px; color: #fff; background: rgba(255,255,255,.12); }
+
+@media (max-width: 759px) {
+  .app { grid-template-columns: 1fr; }
+  .app.aberto .esquerda { display: none; }
+  .app:not(.aberto) .direita { display: none; }
+  #voltar { display: grid; }
+  .msgs { padding: 8px 10px 12px; }
+  .bolha { max-width: 86%; }
+}
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="esquerda" aria-label="Conversas">
+    <div class="marca"><span class="ponto" aria-hidden="true"></span>MeuWhats</div>
+    <div class="faixa" id="faixa" role="status" hidden></div>
+    <div class="busca">
+      <input id="busca" type="search" autocomplete="off" placeholder="Buscar conversa" aria-label="Buscar conversa">
+      <div class="modos" role="group" aria-label="O que buscar">
+        <button type="button" id="modo-conv" aria-pressed="true">Conversas</button>
+        <button type="button" id="modo-msg" aria-pressed="false">Mensagens</button>
+      </div>
+    </div>
+    <ul class="lista" id="lista" aria-live="off"></ul>
+  </aside>
+
+  <main class="direita" id="direita">
+    <div class="vazio-dir" id="vazio-dir"><strong>MeuWhats</strong>Escolha uma conversa à esquerda.</div>
+    <header class="cabeca" id="cabeca" hidden>
+      <button type="button" class="icone" id="voltar" aria-label="Voltar para as conversas">←</button>
+      <div class="avatar" id="cab-avatar" aria-hidden="true"></div>
+      <div class="titulo"><span class="nome" id="cab-nome"></span><span class="sub" id="cab-sub"></span></div>
+    </header>
+    <div class="msgs" id="msgs" hidden>
+      <div class="topo" id="topo"></div>
+      <div id="corrente" role="region" aria-label="Mensagens" aria-live="off"></div>
+      <div id="pendentes"></div>
+    </div>
+    <button type="button" class="novas" id="novas" hidden>↓ novas mensagens</button>
+    <form class="compor" id="compor" hidden>
+      <div class="erro" id="erro-envio" role="alert"></div>
+      <div class="nota" id="nota-envio" hidden></div>
+      <div class="caixa" id="caixa">
+        <textarea id="texto" rows="1" placeholder="Escreva uma mensagem" aria-label="Mensagem"></textarea>
+        <button type="submit" class="enviar" id="enviar" aria-label="Enviar mensagem">➤</button>
+      </div>
+    </form>
+  </main>
+</div>
+<div class="aviso" id="aviso" role="status" hidden></div>
+<div class="so-leitor" id="anuncio" role="status" aria-live="polite" aria-atomic="true"></div>
+<div class="luz" id="luz" role="dialog" aria-modal="true" aria-label="Foto" hidden>
+  <img id="luz-img" alt="Foto em tamanho grande">
+  <button type="button" class="icone fechar" id="luz-fechar" aria-label="Fechar foto">✕</button>
+</div>
+
+<script>
+'use strict';
+/* =========================================================== moldura (defesa contra clickjacking) */
+if (window.top !== window.self) {
+  const msg = document.createElement('p');
+  msg.className = 'moldura';
+  msg.textContent = 'O MeuWhats não abre dentro de outra página. Abra o endereço dele direto no navegador.';
+  document.body.replaceChildren(msg);
+  throw new Error('MeuWhats aberto dentro de uma moldura: a tela não foi montada.');
+}
+document.body.classList.add('livre');
+
+/* =========================================================== utilidades */
+const $ = (s) => document.querySelector(s);
+const enc = encodeURIComponent;
+const pad = (n) => String(n).padStart(2, '0');
+const str = (v) => (v == null ? '' : String(v));
+
+/* href/src só com http(s), blob: ou caminho do próprio servidor ("/api/..."). Nunca javascript:, data: etc. */
+function urlPermitida(v) {
+  const s = str(v).trim();
+  if (/^(https?:|blob:)/i.test(s)) return true;
+  return s.startsWith('/') && s[1] !== '/' && s[1] !== '\\';
+}
+
+/* Cria elemento sem innerHTML. props: class, text, onXxx (evento) e atributos; filhos string viram texto. */
+function h(tag, props, ...filhos) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'text') el.textContent = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if ((k === 'href' || k === 'src') && !urlPermitida(v)) continue;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const f of filhos) if (f != null && f !== false) el.append(f);
+  return el;
+}
+
+function hashDe(s) {
+  let x = 0;
+  for (const ch of str(s)) x = (x * 31 + ch.codePointAt(0)) >>> 0;
+  return x;
+}
+function iniciais(nome) {
+  const palavras = str(nome).replace(/[^\p{L}\p{N}\s]/gu, ' ').trim().split(/\s+/).filter(Boolean);
+  if (!palavras.length) return '?';
+  const a = Array.from(palavras[0])[0] || '';
+  const b = palavras.length > 1 ? Array.from(palavras[1])[0] || '' : '';
+  return (a + b).toUpperCase() || '?';
+}
+/* naoSalvo: nome de perfil (fora da agenda). Aí nada vem do nome: "~", contorno e cor pela chave (o número),
+   para um estranho que se chame igual a um contato não ganhar o mesmo avatar. */
+function avatar(el, nome, naoSalvo, chave) {
+  el.classList.toggle('nao-salvo', !!naoSalvo);
+  if (naoSalvo) {
+    el.textContent = '~';
+    el.style.background = '';
+    el.style.color = `hsl(${hashDe(chave) % 360} 45% 46%)`;
+  } else {
+    el.textContent = iniciais(nome);
+    el.style.background = `hsl(${hashDe(nome) % 360} 45% 46%)`;
+    el.style.color = '';
+  }
+  return el;
+}
+/* Para o campo "telefone" da conversa, que o servidor garante ser telefone. */
+function telefoneBonito(t) {
+  const s = str(t).trim();
+  const d = s.replace(/\D/g, '');
+  const m = /^55(\d{2})(\d{4,5})(\d{4})$/.exec(d);
+  if (m) return `+55 ${m[1]} ${m[2]}-${m[3]}`;
+  if (s.startsWith('+')) return s;
+  return d ? '+' + d : s;
+}
+/* Para o número que vem da chave "p:...", que pode ser um LID (número oculto): só formata telefone do Brasil, sem "+" no resto. */
+function rotuloDaChave(numero) {
+  const m = /^55(\d{2})(\d{4,5})(\d{4})$/.exec(str(numero));
+  return m ? `+55 ${m[1]} ${m[2]}-${m[3]}` : str(numero);
+}
+
+/* =========================================================== datas */
+const DIAS = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
+const MESES = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
+const cacheData = new Map();
+function parseQuando(s) {
+  if (!s) return null;
+  if (cacheData.has(s)) return cacheData.get(s);
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?/.exec(str(s));
+  let d = null;
+  if (m) {
+    let tz = m[7] || '';
+    if (tz && tz !== 'Z' && !tz.includes(':')) tz = tz.slice(0, 3) + ':' + tz.slice(3);
+    d = new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] || '00'}${tz}`);
+    if (isNaN(d)) d = null;
+  }
+  if (cacheData.size > 5000) cacheData.clear();
+  cacheData.set(s, d);
+  return d;
+}
+const hhmm = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const diaChave = (d) => (d ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` : '?');
+function dataDaChave(k) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str(k));
+  return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null;
+}
+function diasAtras(d) {
+  const a = new Date(); a.setHours(0, 0, 0, 0);
+  const b = new Date(d); b.setHours(0, 0, 0, 0);
+  return Math.round((a - b) / 864e5);
+}
+function quandoNaLista(s) {
+  const d = parseQuando(s);
+  if (!d) return '';
+  const n = diasAtras(d);
+  if (n <= 0) return hhmm(d);
+  if (n === 1) return 'Ontem';
+  if (n < 7) return DIAS[d.getDay()];
+  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${String(d.getFullYear()).slice(-2)}`;
+}
+function rotuloDoDia(d) {
+  if (!d) return 'Data desconhecida';
+  const n = diasAtras(d);
+  if (n === 0) return 'Hoje';
+  if (n === 1) return 'Ontem';
+  return `${d.getDate()} de ${MESES[d.getMonth()]} de ${d.getFullYear()}`;
+}
+
+/* =========================================================== rede e avisos */
+let timerAviso = 0;
+function avisar(texto, ms = 4000) {
+  const el = $('#aviso');
+  el.textContent = texto;
+  el.hidden = false;
+  clearTimeout(timerAviso);
+  timerAviso = setTimeout(() => { el.hidden = true; }, ms);
+}
+/* Leitor de tela: só anuncia mensagem nova que chegou pelo polling. */
+let timerAnuncio = 0;
+function anunciar(texto) {
+  const el = $('#anuncio');
+  el.textContent = '';
+  clearTimeout(timerAnuncio);
+  timerAnuncio = setTimeout(() => { el.textContent = texto; }, 120);
+}
+
+/* Toda chamada a /api/* passa por aqui: o servidor recusa (403) o que vier sem X-MeuWhats. */
+function pedir(url, opcoes) {
+  const o = Object.assign({ cache: 'no-store', credentials: 'same-origin' }, opcoes || {});
+  o.headers = Object.assign({}, (opcoes && opcoes.headers) || {}, { 'X-MeuWhats': '1' });
+  return fetch(url, o);
+}
+async function api(url) {
+  let r;
+  try {
+    r = await pedir(url);
+  } catch (e) {
+    throw new Error('Sem resposta do servidor da tela. Tentando de novo…');
+  }
+  let dado = null;
+  try { dado = await r.json(); } catch (e) { /* corpo vazio */ }
+  if (!r.ok) throw new Error((dado && dado.erro) ? str(dado.erro) : `Erro ${r.status} no servidor da tela.`);
+  return dado;
+}
+const urlMidia = (m) => `/api/midia?chat=${enc(str(m.chat))}&id=${enc(str(m.id))}`;
+
+/* Mídia como blob (até 3 downloads ao mesmo tempo) para poder mostrar o erro do servidor.
+   Foto, áudio e vídeo ficam num cache LRU de até 80; documento nunca fica guardado. */
+const LIMITE_CACHE_MIDIA = 80;
+const cacheMidia = new Map(); // url -> { p, v }; a ordem do Map é a do uso (o mais antigo primeiro)
+const filaMidia = [];
+let midiaAtivas = 0;
+
+function baixarMidia(url) {
+  const velha = cacheMidia.get(url);
+  if (velha) {
+    cacheMidia.delete(url);
+    cacheMidia.set(url, velha);
+    return velha.p;
+  }
+  const ent = { p: null, v: null };
+  ent.p = naFila(url, false).then((v) => {
+    if (v.erro) {
+      if (cacheMidia.get(url) === ent) cacheMidia.delete(url);
+    } else {
+      ent.v = v;
+      podarCacheMidia(ent);
+    }
+    return v;
+  });
+  cacheMidia.set(url, ent);
+  return ent.p;
+}
+function baixarDocumento(url) {
+  return naFila(url, true);
+}
+function blobsNaTela() {
+  const s = new Set();
+  for (const el of document.querySelectorAll('img[src^="blob:"], video[src^="blob:"], audio[src^="blob:"]')) s.add(el.getAttribute('src'));
+  return s;
+}
+/* Tira do cache os mais antigos; só revoga o endereço do blob se nada na tela o usa (senão ele fica). */
+function podarCacheMidia(poupar) {
+  if (cacheMidia.size <= LIMITE_CACHE_MIDIA) return;
+  const naTela = blobsNaTela();
+  for (const [url, ent] of cacheMidia) {
+    if (cacheMidia.size <= LIMITE_CACHE_MIDIA) break;
+    if (ent === poupar || !ent.v || naTela.has(ent.v.url)) continue;
+    cacheMidia.delete(url);
+    URL.revokeObjectURL(ent.v.url);
+  }
+}
+function naFila(url, documento) {
+  return new Promise((res) => { filaMidia.push({ url, documento, res }); proximaMidia(); });
+}
+function proximaMidia() {
+  while (midiaAtivas < 3 && filaMidia.length) {
+    const { url, documento, res } = filaMidia.shift();
+    midiaAtivas++;
+    pedir(url, { cache: documento ? 'no-store' : 'default' })
+      .then(async (r) => {
+        if (!r.ok) {
+          let erro = 'Mídia indisponível.';
+          try { const j = await r.json(); if (j && j.erro) erro = str(j.erro); } catch (e) { /* sem json */ }
+          return { erro };
+        }
+        const b = await r.blob();
+        // Documento vira octet-stream: mesmo aberto por engano, o navegador só baixa, nunca mostra.
+        return { url: URL.createObjectURL(documento ? new Blob([b], { type: 'application/octet-stream' }) : b) };
+      })
+      .catch(() => ({ erro: 'Falha ao baixar a mídia.' }))
+      .then((v) => {
+        midiaAtivas--;
+        res(v);
+        proximaMidia();
+      });
+  }
+}
+
+/* =========================================================== estado geral */
+const S = {
+  modo: 'conversas', q: '', conversas: [], conversasJson: '', estado: null,
+  nomes: new Map(), // chave -> nome (da lista e da busca)
+  salvos: new Map(), // chave -> salvo (true/false) de pessoa, da lista e da busca; grupo não entra
+  info: new Map(), // chave -> item de /api/conversas (sobrevive ao filtro da busca)
+  empurrou: false, seqConv: 0, seqBusca: 0, resultados: null, hoje: diaChave(new Date()),
+};
+let chat = null; // conversa aberta
+let alvo = null; // {chave, chat, id} da mensagem achada na busca
+
+/* Por conversa (chave), mesmo com ela fechada: */
+const rascunhos = new Map(); // texto da caixa
+const pendentesPorChave = new Map(); // bolhas "enviando…"
+const enviandoEm = new Set(); // envio em andamento
+const avisosDeEnvio = new Map(); // { texto, recolocar? } do último envio que falhou
+
+function nomeDaConversa(chave) {
+  const c = S.info.get(chave);
+  return (c && str(c.nome)) || S.nomes.get(chave) || (chave.startsWith('p:') ? rotuloDaChave(chave.slice(2)) : chave);
+}
+/* Pessoa cujo nome não é da agenda do dono (o servidor já põe "~ " no nome). */
+function naoSalvo(chave) {
+  const c = S.info.get(chave);
+  if (c && typeof c.salvo === 'boolean') return !c.salvo;
+  return S.salvos.get(chave) === false;
+}
+function podeResponder(chave) {
+  const c = S.info.get(chave);
+  if (c && typeof c.podeResponder === 'boolean') return c.podeResponder;
+  return !/@(broadcast|newsletter)$/.test(chave);
+}
+
+/* =========================================================== estado da ponte */
+async function carregarEstado() {
+  try {
+    const e = (await api('/api/estado')) || {};
+    S.estado = e;
+    const faixa = $('#faixa');
+    if (e.ponte === false) {
+      const d = parseQuando(e.ultima);
+      const ultima = d ? `${pad(d.getDate())}/${pad(d.getMonth() + 1)} ${hhmm(d)}` : 'nenhuma';
+      faixa.textContent = `Ponte desligada ou sem internet: mensagens novas não chegam e não dá para enviar. Última mensagem guardada: ${ultima}`;
+      faixa.hidden = false;
+    } else {
+      faixa.hidden = true;
+    }
+    atualizarCompositor();
+  } catch (err) {
+    avisar(err.message);
+  }
+}
+
+/* =========================================================== lista da esquerda */
+function linhaConversa(c) {
+  const nome = str(c.nome) || str(c.chave);
+  let prefixo = '';
+  if (c.deMim) prefixo = 'Você: ';
+  else if (c.grupo && c.autor) prefixo = str(c.autor) + ': ';
+  const botao = h('button', {
+    type: 'button', class: 'linha' + (chat && chat.chave === c.chave ? ' sel' : ''),
+    onclick: () => abrirPorClique(str(c.chave)),
+  },
+  avatar(h('span', { class: 'avatar', 'aria-hidden': 'true' }), nome, c.salvo === false, str(c.chave)),
+  h('span', { class: 'miolo' },
+    h('span', { class: 'l1' },
+      c.grupo ? h('span', { class: 'grupo-ico', role: 'img', 'aria-label': 'Grupo', text: '👥' }) : null,
+      h('span', { class: 'nome', text: nome }),
+      h('span', { class: 'hora', text: quandoNaLista(c.quando) })),
+    h('span', { class: 'l2' }, h('span', { class: 'previa', text: prefixo + str(c.texto) }))));
+  botao.dataset.chave = str(c.chave);
+  return h('li', null, botao);
+}
+
+function comDestaque(texto, termo) {
+  const frag = document.createDocumentFragment();
+  const t = str(texto);
+  const q = str(termo).toLowerCase();
+  if (!q) { frag.append(t); return frag; }
+  const baixo = t.toLowerCase();
+  let i = 0;
+  for (;;) {
+    const j = baixo.indexOf(q, i);
+    if (j < 0) { frag.append(t.slice(i)); break; }
+    frag.append(t.slice(i, j), h('mark', { text: t.slice(j, j + q.length) }));
+    i = j + q.length;
+  }
+  return frag;
+}
+
+function linhaResultado(m, termo) {
+  const nome = str(m.conversa) || str(m.chave);
+  let prefixo = '';
+  if (m.deMim) prefixo = 'Você: ';
+  else if (m.autor) prefixo = str(m.autor) + ': ';
+  const previa = h('span', { class: 'previa' }, prefixo, comDestaque(m.texto, termo));
+  const botao = h('button', {
+    type: 'button', class: 'linha',
+    onclick: () => {
+      S.nomes.set(str(m.chave), nome);
+      if (typeof m.conversaSalva === 'boolean') S.salvos.set(str(m.chave), m.conversaSalva);
+      alvo = { chave: str(m.chave), chat: str(m.chat), id: str(m.id) };
+      abrirPorClique(str(m.chave));
+    },
+  },
+  avatar(h('span', { class: 'avatar', 'aria-hidden': 'true' }), nome, m.conversaSalva === false, str(m.chave)),
+  h('span', { class: 'miolo' },
+    h('span', { class: 'l1' }, h('span', { class: 'nome', text: nome }), h('span', { class: 'hora', text: quandoNaLista(m.quando) })),
+    h('span', { class: 'l2' }, previa)));
+  return h('li', null, botao);
+}
+
+function listaVazia(texto) {
+  $('#lista').replaceChildren(h('li', { class: 'vazio', text: texto }));
+}
+
+function renderConversas() {
+  if (S.modo !== 'conversas') return;
+  const ul = $('#lista');
+  const foco = document.activeElement && ul.contains(document.activeElement) ? document.activeElement.dataset.chave : null;
+  if (!S.conversas.length) return listaVazia(S.q ? 'Nenhuma conversa encontrada.' : 'Nenhuma conversa.');
+  ul.replaceChildren(...S.conversas.map(linhaConversa));
+  if (foco != null) {
+    for (const b of ul.querySelectorAll('button.linha')) if (b.dataset.chave === foco) { b.focus({ preventScroll: true }); break; }
+  }
+}
+
+function renderResultados() {
+  if (S.modo !== 'mensagens' || !S.resultados) return;
+  const { q, arr } = S.resultados;
+  $('#lista').replaceChildren(...arr.map((m) => linhaResultado(m, q)));
+}
+
+function marcarSelecionada() {
+  for (const b of document.querySelectorAll('#lista button.linha')) {
+    if (b.dataset.chave != null) b.classList.toggle('sel', !!chat && b.dataset.chave === chat.chave);
+  }
+}
+
+async function carregarConversas() {
+  if (S.modo !== 'conversas') return;
+  const seq = ++S.seqConv;
+  try {
+    const lista = await api('/api/conversas?q=' + enc(S.q));
+    if (seq !== S.seqConv || S.modo !== 'conversas') return;
+    const arr = (Array.isArray(lista) ? lista : []).filter((c) => c && typeof c === 'object' && c.chave);
+    for (const c of arr) {
+      S.info.set(str(c.chave), c);
+      if (c.nome) S.nomes.set(str(c.chave), str(c.nome));
+      if (typeof c.salvo === 'boolean') S.salvos.set(str(c.chave), c.salvo);
+    }
+    const json = JSON.stringify(arr);
+    const primeira = !S.conversasJson;
+    S.conversas = arr;
+    if (json !== S.conversasJson || primeira) { S.conversasJson = json; renderConversas(); }
+    atualizarCabecalho();
+    atualizarCompositor();
+  } catch (err) {
+    // Resposta velha (o modo ou a busca mudou nesse meio tempo) não mexe na lista.
+    if (seq !== S.seqConv || S.modo !== 'conversas') return;
+    avisar(err.message);
+    if (!S.conversas.length) listaVazia('Não consegui ler as conversas.');
+  }
+}
+
+async function buscarMensagens() {
+  const q = S.q;
+  const seq = ++S.seqBusca;
+  S.resultados = null;
+  if (q.length < 2) return listaVazia('Digite ao menos 2 letras para buscar nas mensagens.');
+  listaVazia('Buscando…');
+  try {
+    const lista = await api('/api/busca?q=' + enc(q));
+    if (seq !== S.seqBusca || S.modo !== 'mensagens') return;
+    const arr = (Array.isArray(lista) ? lista : []).filter((m) => m && typeof m === 'object');
+    if (!arr.length) return listaVazia('Nenhuma mensagem encontrada.');
+    S.resultados = { q, arr };
+    renderResultados();
+  } catch (err) {
+    if (seq === S.seqBusca && S.modo === 'mensagens') listaVazia(err.message);
+  }
+}
+
+function trocarModo(modo) {
+  // Invalida o que ainda estiver a caminho dos dois lados: resposta velha não apaga a lista do outro modo.
+  S.seqConv++;
+  S.seqBusca++;
+  S.modo = modo;
+  $('#modo-conv').setAttribute('aria-pressed', String(modo === 'conversas'));
+  $('#modo-msg').setAttribute('aria-pressed', String(modo === 'mensagens'));
+  const ph = modo === 'conversas' ? 'Buscar conversa' : 'Buscar nas mensagens';
+  $('#busca').placeholder = ph;
+  $('#busca').setAttribute('aria-label', ph);
+  if (modo === 'conversas') { S.conversasJson = ''; carregarConversas(); } else buscarMensagens();
+}
+
+/* =========================================================== conversa aberta */
+const LIMITE = 60; // página inicial e de mensagens antigas
+const LIMITE_POLL = 200;
+const corrente = $('#corrente');
+const caixaMsgs = $('#msgs');
+let observador = null;
+
+function pertoDoFim() {
+  return caixaMsgs.scrollHeight - caixaMsgs.scrollTop - caixaMsgs.clientHeight < 120;
+}
+function irProFim() {
+  caixaMsgs.scrollTop = caixaMsgs.scrollHeight;
+  $('#novas').hidden = true;
+}
+
+function atualizarCabecalho() {
+  if (!chat) return;
+  const c = S.info.get(chat.chave);
+  const nome = nomeDaConversa(chat.chave);
+  const grupo = c ? !!c.grupo : chat.grupo;
+  let sub = '';
+  if (grupo) sub = 'Grupo';
+  else if (c && c.oculto) sub = nome === 'Número oculto' ? '' : 'Número oculto';
+  else if (c && c.telefone) sub = telefoneBonito(c.telefone);
+  const fora = !grupo && naoSalvo(chat.chave);
+  if (fora) sub = (sub ? sub + ' · ' : '') + 'Não está nos seus contatos';
+  $('#cab-nome').textContent = nome;
+  $('#cab-nome').title = nome;
+  $('#cab-sub').textContent = sub;
+  avatar($('#cab-avatar'), nome, fora, chat.chave);
+  document.title = nome + ' · MeuWhats';
+}
+
+/* Só vira link o que é http(s) de verdade (conferido pelo URL do navegador); o resto fica texto. */
+function linkificar(texto) {
+  const frag = document.createDocumentFragment();
+  const t = str(texto);
+  const re = /https?:\/\/[^\s<>"']+/gi;
+  let i = 0;
+  let m;
+  while ((m = re.exec(t))) {
+    let url = m[0];
+    const sobra = /[.,;:!?)\]}]+$/.exec(url);
+    if (sobra) url = url.slice(0, -sobra[0].length);
+    let href = null;
+    try {
+      const u = new URL(url);
+      if (u.protocol === 'http:' || u.protocol === 'https:') href = u.href;
+    } catch (e) { /* não é URL */ }
+    frag.append(t.slice(i, m.index));
+    frag.append(href ? h('a', { href, target: '_blank', rel: 'noopener noreferrer', text: url }) : url);
+    i = m.index + url.length;
+    re.lastIndex = Math.max(i, m.index + 1);
+  }
+  frag.append(t.slice(i));
+  return frag;
+}
+
+function erroNaMidia(caixa, erro, tentar) {
+  const linha = h('span', { class: 'erro-midia', text: erro });
+  if (tentar) linha.append(h('button', { type: 'button', class: 'mini', text: 'Tentar de novo', onclick: () => { linha.remove(); tentar(); } }));
+  caixa.append(linha);
+}
+
+function blocoDeMidia(m) {
+  const url = urlMidia(m);
+  const caixa = h('div', { class: 'midia' });
+  if (m.midia === 'image') {
+    const espera = h('div', { class: 'foto-espera', text: '📷 Foto' });
+    caixa.append(espera);
+    caixa._carregar = () => {
+      espera.textContent = 'Baixando foto…';
+      baixarMidia(url).then((v) => {
+        if (v.erro) { espera.textContent = '📷 Foto'; return erroNaMidia(caixa, v.erro, caixa._carregar); }
+        const perto = pertoDoFim();
+        const acima = espera.getBoundingClientRect().bottom <= caixaMsgs.getBoundingClientRect().top;
+        const h0 = espera.offsetHeight;
+        const img = h('img', { alt: 'Foto', src: v.url, tabindex: '0' });
+        const abrir = () => abrirLuz(v.url, img);
+        img.addEventListener('click', abrir);
+        img.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); abrir(); } });
+        img.addEventListener('load', () => {
+          if (perto) irProFim();
+          else if (acima) caixaMsgs.scrollTop += img.offsetHeight - h0;
+        }, { once: true });
+        img.addEventListener('error', () => {
+          img.replaceWith(espera);
+          espera.textContent = '📷 Foto';
+          erroNaMidia(caixa, 'Não dá para mostrar esta foto aqui.');
+        }, { once: true });
+        espera.replaceWith(img);
+      });
+    };
+    if (observador) observador.observe(caixa); else caixa._carregar();
+  } else if (m.midia === 'audio' || m.midia === 'video') {
+    const ehAudio = m.midia === 'audio';
+    const botao = h('button', { type: 'button', class: 'botao-midia', text: ehAudio ? '▶ Ouvir áudio' : '▶ Ver vídeo' });
+    botao.addEventListener('click', () => {
+      botao.disabled = true;
+      botao.textContent = 'Baixando…';
+      baixarMidia(url).then((v) => {
+        if (v.erro) {
+          botao.disabled = false;
+          botao.textContent = ehAudio ? '▶ Ouvir áudio' : '▶ Ver vídeo';
+          const velho = caixa.querySelector('.erro-midia');
+          if (velho) velho.remove();
+          return erroNaMidia(caixa, v.erro);
+        }
+        const player = h(ehAudio ? 'audio' : 'video', { controls: true, src: v.url, preload: 'metadata' });
+        botao.replaceWith(player);
+        const p = player.play();
+        if (p && p.catch) p.catch(() => {});
+      });
+    });
+    caixa.append(botao);
+  } else if (m.midia === 'document') {
+    const nome = str(m.arquivo) || 'Documento';
+    const link = h('a', { class: 'doc', href: url, download: nome, text: '📄 ' + nome });
+    link.addEventListener('click', (e) => {
+      e.preventDefault();
+      if (link.dataset.baixando) return;
+      link.dataset.baixando = '1';
+      const velho = caixa.querySelector('.erro-midia');
+      if (velho) velho.remove();
+      baixarDocumento(url).then((v) => {
+        delete link.dataset.baixando;
+        if (v.erro) return erroNaMidia(caixa, v.erro);
+        const a = h('a', { href: v.url, download: nome });
+        document.body.append(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(v.url), 1000);
+      });
+    });
+    caixa.append(link);
+  } else {
+    caixa.append(h('span', { class: 'semtexto', text: 'Mídia (' + str(m.midia) + ')' }));
+  }
+  return caixa;
+}
+
+/* Identidade da mensagem na conversa `chave`. Na conversa de pessoa ("p:"), a mesma mensagem pode estar gravada
+   pelo telefone e pelo LID: aí vale só o id. Em grupo e no resto, chat|id. */
+const chaveMsg = (chave, m) => (str(chave).startsWith('p:') ? str(m.id) : str(m.chat) + '|' + str(m.id));
+const quemFalou = (m) => str(m.autorId) || str(m.autor);
+const diaDe = (m) => diaChave(parseQuando(m.quando));
+const validas = (l) => (Array.isArray(l) ? l.filter((m) => m && typeof m === 'object' && m.id != null) : []);
+
+function tempoDe(m) {
+  const d = parseQuando(m.quando);
+  return d ? d.getTime() : -Infinity;
+}
+/* Ordem da conversa: horário, depois id (a mesma do servidor). */
+function compararMsg(a, b) {
+  const ta = tempoDe(a);
+  const tb = tempoDe(b);
+  if (ta !== tb) return ta < tb ? -1 : 1;
+  const ia = str(a.id);
+  const ib = str(b.id);
+  return ia < ib ? -1 : (ia > ib ? 1 : 0);
+}
+function mesclar(a, b) {
+  const r = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) r.push(compararMsg(a[i], b[j]) <= 0 ? a[i++] : b[j++]);
+  while (i < a.length) r.push(a[i++]);
+  while (j < b.length) r.push(b[j++]);
+  return r;
+}
+/* Só a página inicial e o polling avançam maxSeq. A página de antigas vem por horário e pode trazer rowid alto
+   (a sincronização de histórico regrava linhas): avançar por ela pularia para sempre mensagens novas ainda não lidas. */
+function notarSeq(c, m) {
+  const s = Number(m.seq);
+  if (Number.isFinite(s) && s > c.maxSeq) c.maxSeq = s;
+}
+
+/* Bolhas "enviando…" que já viraram mensagem de verdade: cada mensagem minha casa com uma bolha só, pelo texto,
+   e só se não for mais antiga que a bolha (com folga para relógio), para uma página de antigas não casar com um
+   "ok" de meses atrás. */
+const FOLGA_PENDENTE = 10 * 60 * 1000;
+function pendentesQueChegaram(pend, novas) {
+  const sobra = pend.slice();
+  const casadas = [];
+  for (const m of novas) {
+    if (!m.deMim || !sobra.length) continue;
+    const t = tempoDe(m);
+    const i = sobra.findIndex((p) => p.texto.trim() === str(m.texto).trim() && t >= p.criado - FOLGA_PENDENTE);
+    if (i >= 0) casadas.push(sobra.splice(i, 1)[0]);
+  }
+  return casadas;
+}
+function tirarPendentesQueChegaram(c, novas) {
+  const pend = pendentesPorChave.get(c.chave);
+  if (!pend || !pend.length) return;
+  for (const p of pendentesQueChegaram(pend, novas)) removerPendente(p);
+}
+
+function separador(dia) {
+  const sep = h('div', { class: 'dia' }, h('span', { text: rotuloDoDia(dataDaChave(dia)) }));
+  sep.dataset.dia = dia;
+  return sep;
+}
+
+/** A linha de uma mensagem, sem o nome do autor (ele depende da anterior: ver ajustarAutor). */
+function criarLinha(m) {
+  const d = parseQuando(m.quando);
+  const bolha = h('div', { class: 'bolha' });
+  if (m.midia) bolha.append(blocoDeMidia(m));
+  /* "editada"/"apagada" só vêm da ponte nova (na antiga são sempre false). Apagada mantém o texto, marcada. */
+  const marcas = [];
+  if (m.apagada === true) marcas.push(h('span', { class: 'marca-msg', text: 'apagada' }));
+  if (m.editada === true) marcas.push(h('span', { class: 'marca-msg', text: 'editada' }));
+  const rodape = h('span', { class: 'rodape' }, ...marcas, d ? hhmm(d) : '');
+  if (m.apagada === true) bolha.classList.add('apagada');
+  if (str(m.texto)) bolha.append(h('div', { class: 'texto' }, linkificar(m.texto), rodape));
+  else if (!m.midia) bolha.append(h('div', { class: 'texto' }, h('span', { class: 'semtexto', text: '(mensagem sem texto)' }), rodape));
+  else bolha.append(h('div', null, rodape));
+  const reacoes = Array.isArray(m.reacoes) ? m.reacoes.filter((r) => r && str(r.emoji)) : [];
+  if (reacoes.length) {
+    bolha.append(h('div', { class: 'reacoes', 'aria-label': 'Reações' },
+      ...reacoes.map((r) => h('span', { class: 'reacao', text: `${str(r.emoji)} ${str(r.autor)}`.trim() }))));
+  }
+  const linha = h('div', { class: 'msg' + (m.deMim ? ' mim' : '') }, bolha);
+  linha.dataset.dia = diaChave(d);
+  linha._bolha = bolha;
+  linha._autor = null;
+  return linha;
+}
+
+function ajustarAutor(linha, m, anterior, grupo) {
+  const quer = grupo && !m.deMim
+    && (!anterior || diaDe(anterior) !== diaDe(m) || anterior.deMim || quemFalou(anterior) !== quemFalou(m));
+  if (quer && !linha._autor) {
+    const nome = str(m.autor) || str(m.autorId) || 'Alguém';
+    // Fora da agenda ("~ nome de perfil"): o telefone vai ao lado, menor, como no app.
+    const tel = m.autorSalvo === false && str(m.autorTelefone) && str(m.autorTelefone) !== nome
+      ? h('span', { class: 'autor-tel', text: str(m.autorTelefone) }) : null;
+    const autor = h('div', { class: 'autor' }, nome, tel);
+    autor.style.setProperty('--h', String(hashDe(quemFalou(m)) % 360));
+    linha._bolha.prepend(autor);
+    linha._autor = autor;
+  } else if (!quer && linha._autor) {
+    linha._autor.remove();
+    linha._autor = null;
+  }
+}
+
+/* Separadores de dia e linhas de `lista` (ordenada), reaproveitando a linha já criada de cada mensagem. */
+function nosEmSequencia(c, lista, anterior) {
+  const frag = document.createDocumentFragment();
+  for (const m of lista) {
+    const dia = diaDe(m);
+    if (!anterior || diaDe(anterior) !== dia) frag.append(separador(dia));
+    const k = chaveMsg(c.chave, m);
+    let linha = c.porChave.get(k);
+    if (!linha) { linha = criarLinha(m); c.porChave.set(k, linha); }
+    ajustarAutor(linha, m, anterior, c.grupo);
+    frag.append(linha);
+    anterior = m;
+  }
+  return frag;
+}
+
+/* Primeira linha de mensagem visível e onde ela está, para manter a posição depois de redesenhar. */
+function ancora() {
+  const filhos = corrente.children;
+  if (!filhos.length) return null;
+  const topo = caixaMsgs.getBoundingClientRect().top;
+  let lo = 0;
+  let hi = filhos.length - 1;
+  let achado = -1;
+  while (lo <= hi) {
+    const meio = (lo + hi) >> 1;
+    if (filhos[meio].getBoundingClientRect().bottom > topo) { achado = meio; hi = meio - 1; } else lo = meio + 1;
+  }
+  if (achado < 0) return null;
+  let i = achado;
+  while (i < filhos.length && !filhos[i].classList.contains('msg')) i++;
+  if (i >= filhos.length) return null;
+  return { el: filhos[i], y: filhos[i].getBoundingClientRect().top - topo };
+}
+function restaurarAncora(a) {
+  if (!a || !a.el.isConnected) return;
+  const topo = caixaMsgs.getBoundingClientRect().top;
+  caixaMsgs.scrollTop += (a.el.getBoundingClientRect().top - topo) - a.y;
+}
+
+/**
+ * Junta mensagens na conversa aberta, sem repetir (chaveMsg) e na ordem (horário, id).
+ * Tudo depois da última: acrescenta no fim. Tudo antes da primeira: põe no começo, mantendo a rolagem.
+ * Senão (chegou mensagem no meio): redesenha a lista reaproveitando as linhas (a mídia já baixada fica)
+ * e mantém a mensagem que estava no topo da tela no mesmo lugar. Tira as bolhas "enviando…" que chegaram.
+ * Todo caminho (início, antigas, polling) passa por aqui. Devolve as mensagens que entraram.
+ */
+function incorporar(c, lista) {
+  const vistos = new Set();
+  const novas = [];
+  for (const m of lista) {
+    const k = chaveMsg(c.chave, m);
+    if (c.porChave.has(k) || vistos.has(k)) continue;
+    vistos.add(k);
+    novas.push(m);
+  }
+  if (!novas.length) return novas;
+  novas.sort(compararMsg);
+  const primeira = c.msgs[0];
+  const ultima = c.msgs[c.msgs.length - 1];
+  if (!ultima || compararMsg(novas[0], ultima) > 0) {
+    corrente.append(nosEmSequencia(c, novas, ultima || null));
+    for (const m of novas) c.msgs.push(m);
+  } else if (compararMsg(novas[novas.length - 1], primeira) < 0) {
+    const antesAltura = caixaMsgs.scrollHeight;
+    const antesTopo = caixaMsgs.scrollTop;
+    const frag = nosEmSequencia(c, novas, null);
+    const ultimaNova = novas[novas.length - 1];
+    const sepVelho = corrente.firstElementChild;
+    if (sepVelho && sepVelho.classList.contains('dia') && sepVelho.dataset.dia === diaDe(ultimaNova)) sepVelho.remove();
+    const linhaVelha = c.porChave.get(chaveMsg(c.chave, primeira));
+    if (linhaVelha) ajustarAutor(linhaVelha, primeira, ultimaNova, c.grupo);
+    corrente.prepend(frag);
+    c.msgs = novas.concat(c.msgs);
+    caixaMsgs.scrollTop = antesTopo + (caixaMsgs.scrollHeight - antesAltura);
+  } else {
+    const a = ancora();
+    const focado = corrente.contains(document.activeElement) ? document.activeElement : null;
+    c.msgs = mesclar(c.msgs, novas);
+    corrente.replaceChildren(nosEmSequencia(c, c.msgs, null));
+    restaurarAncora(a);
+    if (focado && focado.isConnected) focado.focus({ preventScroll: true });
+  }
+  tirarPendentesQueChegaram(c, novas);
+  return novas;
+}
+
+function textoDoTopo() {
+  if (!chat) return;
+  const c = chat;
+  let t = '';
+  if (c.erro) t = c.erro;
+  else if (!c.carregou) t = 'Carregando…';
+  else if (c.antigasEmCurso) t = 'Carregando mensagens antigas…';
+  else if (!c.msgs.length) t = 'Nenhuma mensagem guardada nesta conversa.';
+  else if (c.fim) t = 'Início da conversa';
+  $('#topo').textContent = t;
+}
+
+async function carregarInicio(c) {
+  c.buscando = true;
+  try {
+    const arr = validas(await api(`/api/mensagens?chave=${enc(c.chave)}&limite=${LIMITE}`));
+    if (c !== chat) return;
+    for (const m of arr) notarSeq(c, m);
+    c.fim = arr.length < LIMITE;
+    c.carregou = true;
+    c.erro = null;
+    incorporar(c, arr);
+    textoDoTopo();
+    irProFim();
+    // Com mensagem achada na busca, a rolagem é dela: o irProFim do próximo quadro a jogaria de volta para o fim.
+    if (alvo && alvo.chave === c.chave) irParaAlvo();
+    else requestAnimationFrame(() => { if (c === chat) irProFim(); });
+  } catch (err) {
+    if (c !== chat) return;
+    if (!c.erro) avisar(err.message);
+    c.erro = err.message; // o polling tenta de novo
+    textoDoTopo();
+  } finally {
+    c.buscando = false;
+  }
+}
+
+function carregarAntigas() {
+  const c = chat;
+  if (!c || !c.carregou || c.fim || !c.msgs.length) return Promise.resolve(0);
+  if (c.antigasEmCurso) return c.antigasEmCurso;
+  const velha = c.msgs[0];
+  c.antigasEmCurso = (async () => {
+    try {
+      const arr = validas(await api(`/api/mensagens?chave=${enc(c.chave)}&limite=${LIMITE}`
+        + `&antes=${enc(str(velha.quando))}&antesId=${enc(str(velha.id))}`));
+      if (c !== chat) return 0;
+      // Sem notarSeq aqui: ver o comentário de notarSeq.
+      const novas = incorporar(c, arr);
+      // Início da conversa: a página veio menor que o pedido (ou não trouxe nada novo, para não pedir a mesma de novo).
+      if (arr.length < LIMITE || !novas.length) c.fim = true;
+      return novas.length;
+    } catch (err) {
+      if (c === chat) avisar(err.message);
+      return 0;
+    } finally {
+      c.antigasEmCurso = null;
+      if (c === chat) {
+        // O polling que chegou durante este pedido guardou o que era mais antigo que a primeira mensagem (a página
+        // pode ter sido lida no banco antes delas entrarem). Agora, com a primeira nova, passam pela triagem de novo:
+        // o que ficou entre ela e a antiga primeira entra; o que é ainda mais antigo vem na próxima página.
+        if (c.adiadas.length) {
+          const adiadas = c.adiadas;
+          c.adiadas = [];
+          receberDoPoll(c, adiadas);
+        }
+        textoDoTopo();
+      }
+    }
+  })();
+  textoDoTopo();
+  return c.antigasEmCurso;
+}
+
+function anunciarChegada(c, lista) {
+  const conversa = nomeDaConversa(c.chave);
+  if (lista.length > 1) return anunciar(`${lista.length} novas mensagens em ${conversa}`);
+  const m = lista[0];
+  if (c.grupo) anunciar(`Nova mensagem de ${str(m.autor) || str(m.autorId) || 'alguém'} em ${conversa}`);
+  else anunciar(`Nova mensagem de ${conversa}`);
+}
+
+/**
+ * Triagem do que o polling trouxe. Mais antiga que `primeira` (sem ter chegado ao início): a página de antigas traz
+ * depois, porque o pedido dela sai com a mensagem já no banco. Exceção: com uma página de antigas a caminho
+ * (`emCurso`), ela pode ter sido lida antes de a mensagem entrar; aí a mensagem fica `adiada`, nunca descartada
+ * (maxSeq já passou dela, o polling não a traz de novo).
+ */
+function triarDoPoll(primeira, fim, emCurso, arr) {
+  const entram = [];
+  const adiadas = [];
+  for (const m of arr) {
+    if (primeira && !fim && compararMsg(m, primeira) < 0) {
+      if (emCurso) adiadas.push(m);
+      continue;
+    }
+    entram.push(m);
+  }
+  return { entram, adiadas };
+}
+
+/* O polling traz o que entrou no banco depois de maxSeq, em ordem de horário; pode ser mais antigo que o já mostrado. */
+function receberDoPoll(c, arr) {
+  const { entram: candidatas, adiadas } = triarDoPoll(c.msgs[0], c.fim, !!c.antigasEmCurso, arr);
+  for (const m of adiadas) c.adiadas.push(m);
+  const ultimaAntes = c.msgs[c.msgs.length - 1] || null;
+  const perto = pertoDoFim();
+  const novas = incorporar(c, candidatas);
+  if (!novas.length) return;
+  const depoisDaUltima = (m) => !ultimaAntes || compararMsg(m, ultimaAntes) > 0;
+  const minha = novas.some((m) => m.deMim); // as bolhas "enviando…" já saíram no incorporar
+  const noFim = novas.some(depoisDaUltima);
+  if (perto || (minha && noFim)) irProFim();
+  else if (noFim) $('#novas').hidden = false;
+  const chegando = novas.filter((m) => !m.deMim && depoisDaUltima(m));
+  if (chegando.length) anunciarChegada(c, chegando);
+  textoDoTopo();
+}
+
+async function pollMensagens() {
+  const c = chat;
+  if (!c) return;
+  if (!c.carregou) {
+    if (!c.buscando) carregarInicio(c);
+    return;
+  }
+  if (c.buscando) { c.denovo = true; return; }
+  c.buscando = true;
+  try {
+    const seqAntes = c.maxSeq;
+    const arr = validas(await api(`/api/mensagens?chave=${enc(c.chave)}&limite=${LIMITE_POLL}&desde=${enc(String(c.maxSeq))}`));
+    if (c !== chat) return;
+    if (c.erro) { c.erro = null; textoDoTopo(); }
+    for (const m of arr) notarSeq(c, m);
+    receberDoPoll(c, arr);
+    if (arr.length >= LIMITE_POLL && c.maxSeq > seqAntes) c.denovo = true; // ainda tem mais
+  } catch (err) {
+    if (c !== chat) return;
+    if (!c.erro) avisar(err.message);
+    c.erro = err.message;
+    textoDoTopo();
+  } finally {
+    c.buscando = false;
+    if (c.denovo && c === chat) { c.denovo = false; pollMensagens(); }
+  }
+}
+
+async function irParaAlvo() {
+  if (!chat || !alvo || alvo.chave !== chat.chave) return;
+  // Conversa ainda lendo a primeira página: o alvo fica, e o carregarInicio vai até ele quando terminar.
+  if (!chat.carregou) return;
+  const k = chaveMsg(chat.chave, alvo);
+  alvo = null;
+  for (let pagina = 0; pagina <= 10; pagina++) {
+    const el = chat.porChave.get(k);
+    if (el) {
+      el.scrollIntoView({ block: 'center' });
+      el.classList.add('destaque');
+      setTimeout(() => el.classList.remove('destaque'), 2500);
+      return;
+    }
+    if (chat.fim || pagina === 10) break;
+    const c = chat;
+    const n = await carregarAntigas();
+    if (c !== chat || !n) break;
+  }
+  if (chat) avisar('Não achei essa mensagem nas páginas carregadas.');
+}
+
+function limparPainel() {
+  if (observador) observador.disconnect();
+  observador = null;
+  corrente.replaceChildren();
+  $('#pendentes').replaceChildren();
+  $('#novas').hidden = true;
+  $('#erro-envio').replaceChildren();
+  $('#topo').textContent = '';
+}
+
+/* O texto da caixa fica com a conversa aberta, antes de trocar ou fechar (o input já guarda; isto garante). */
+function guardarRascunho() {
+  if (!chat) return;
+  if (areaTexto.value) rascunhos.set(chat.chave, areaTexto.value);
+  else rascunhos.delete(chat.chave);
+}
+
+function abrirConversa(chave) {
+  guardarRascunho();
+  limparPainel();
+  chat = {
+    chave, grupo: chave.endsWith('@g.us'), msgs: [], porChave: new Map(), maxSeq: 0,
+    fim: false, carregou: false, buscando: false, denovo: false, antigasEmCurso: null, erro: null,
+    adiadas: [], // do polling, à espera da página de antigas em curso (ver triarDoPoll)
+  };
+  observador = 'IntersectionObserver' in window ? new IntersectionObserver((itens) => {
+    for (const it of itens) {
+      if (!it.isIntersecting) continue;
+      observador.unobserve(it.target);
+      if (it.target._carregar) it.target._carregar();
+    }
+  }, { root: caixaMsgs, rootMargin: '300px 0px' }) : null;
+  $('#vazio-dir').hidden = true;
+  $('#cabeca').hidden = false;
+  caixaMsgs.hidden = false;
+  $('#compor').hidden = false;
+  $('#app').classList.add('aberto');
+  areaTexto.value = rascunhos.get(chave) || '';
+  $('#pendentes').replaceChildren(...(pendentesPorChave.get(chave) || []).map((p) => p.linha));
+  atualizarCabecalho();
+  marcarSelecionada();
+  atualizarCompositor();
+  mostrarAvisoDeEnvio();
+  crescer();
+  textoDoTopo();
+  carregarInicio(chat);
+}
+
+function fecharConversa() {
+  guardarRascunho();
+  limparPainel();
+  chat = null;
+  areaTexto.value = '';
+  $('#vazio-dir').hidden = false;
+  $('#cabeca').hidden = true;
+  caixaMsgs.hidden = true;
+  $('#compor').hidden = true;
+  $('#app').classList.remove('aberto');
+  document.title = 'MeuWhats';
+  marcarSelecionada();
+}
+
+/* =========================================================== envio */
+const areaTexto = $('#texto');
+const MSG_INCERTO = 'Não deu para confirmar o envio. A mensagem pode ter saído: confira na conversa antes de mandar de novo.';
+const MSG_SEM_CONFIRMACAO = 'Não deu para confirmar o envio. A mensagem pode ter sido enviada: confira na conversa antes de mandar de novo.';
+
+/**
+ * Desfecho do POST /api/enviar. resp: { status, ok } da resposta, ou null quando o fetch falhou depois de o POST
+ * sair; dado: o JSON lido (undefined se não deu para ler).
+ * Falha certa (nada saiu, o texto volta para a caixa) só com uma resposta que diz ok:false, status diferente de
+ * 504 e sem "incerto". Todo o resto que não é sucesso é incerto: pode ter saído.
+ */
+function desfechoDoEnvio(resp, dado) {
+  const d = dado && typeof dado === 'object' ? dado : null;
+  if (!resp) return { tipo: 'incerto', texto: 'Sem resposta do servidor da tela. ' + MSG_SEM_CONFIRMACAO };
+  if (resp.ok && d && d.ok === true) return { tipo: 'ok' };
+  if (d && d.ok === false && resp.status !== 504 && !d.incerto) {
+    return { tipo: 'falha', texto: d.erro ? str(d.erro) : `Falha no envio (erro ${resp.status}).` };
+  }
+  if (resp.status === 504 || (d && d.incerto)) return { tipo: 'incerto', texto: d && d.erro ? str(d.erro) : MSG_INCERTO };
+  return { tipo: 'incerto', texto: MSG_SEM_CONFIRMACAO };
+}
+
+function crescer() {
+  areaTexto.style.height = 'auto';
+  areaTexto.style.height = Math.min(areaTexto.scrollHeight + 2, 160) + 'px';
+}
+
+function atualizarCompositor() {
+  const e = S.estado;
+  const responde = !chat || podeResponder(chat.chave);
+  let motivo = '';
+  if (!responde) motivo = 'Não dá para responder nesta conversa.';
+  else if (e && e.envio === 'nenhum') motivo = 'Envio desligado no envio.conf';
+  else if (e && e.ponte === false) motivo = 'Ponte desligada ou sem internet: não dá para enviar agora.';
+  const nota = $('#nota-envio');
+  nota.textContent = motivo;
+  nota.hidden = !motivo;
+  $('#caixa').hidden = !responde;
+  areaTexto.disabled = !!motivo;
+  $('#enviar').disabled = !!motivo || (!!chat && enviandoEm.has(chat.chave));
+  areaTexto.placeholder = motivo || 'Escreva uma mensagem';
+}
+
+/* O aviso do último envio que falhou, da conversa aberta (cada conversa guarda o seu). */
+function mostrarAvisoDeEnvio() {
+  const el = $('#erro-envio');
+  const a = chat ? avisosDeEnvio.get(chat.chave) : null;
+  if (!a) { el.replaceChildren(); return; }
+  const chave = chat.chave;
+  const filhos = [a.texto];
+  if (a.recolocar != null) {
+    filhos.push(h('button', {
+      type: 'button', class: 'mini', text: 'Recolocar texto',
+      onclick: () => {
+        const texto = a.recolocar;
+        a.recolocar = null;
+        devolverAoRascunho(chave, texto);
+        mostrarAvisoDeEnvio();
+        if (chat && chat.chave === chave && !areaTexto.disabled) areaTexto.focus();
+      },
+    }));
+  }
+  el.replaceChildren(...filhos);
+}
+
+/* Põe o texto de volta na caixa daquela conversa (antes do que já estiver escrito nela). */
+function devolverAoRascunho(chave, texto) {
+  const aberta = !!chat && chat.chave === chave;
+  const atual = aberta ? areaTexto.value : (rascunhos.get(chave) || '');
+  const novo = atual.trim() ? texto + '\n' + atual : texto;
+  rascunhos.set(chave, novo);
+  if (aberta) { areaTexto.value = novo; crescer(); }
+}
+
+function adicionarPendente(chave, texto) {
+  const linha = h('div', { class: 'msg mim pendente' },
+    h('div', { class: 'bolha' }, h('div', { class: 'texto' }, texto, h('span', { class: 'rodape', text: 'enviando…' }))));
+  const p = { texto, linha, chave, criado: Date.now() };
+  if (!pendentesPorChave.has(chave)) pendentesPorChave.set(chave, []);
+  pendentesPorChave.get(chave).push(p);
+  if (chat && chat.chave === chave) { $('#pendentes').append(linha); irProFim(); }
+  return p;
+}
+function removerPendente(p) {
+  p.linha.remove();
+  const lista = pendentesPorChave.get(p.chave);
+  if (!lista) return;
+  const i = lista.indexOf(p);
+  if (i >= 0) lista.splice(i, 1);
+  if (!lista.length) pendentesPorChave.delete(p.chave);
+}
+
+async function enviar() {
+  if (!chat) return;
+  const chave = chat.chave;
+  if (areaTexto.disabled || enviandoEm.has(chave)) return;
+  const texto = areaTexto.value;
+  if (!texto.trim()) return;
+  // O texto sai da caixa na hora e vira a bolha "enviando…" desta conversa.
+  areaTexto.value = '';
+  rascunhos.delete(chave);
+  crescer();
+  avisosDeEnvio.delete(chave);
+  mostrarAvisoDeEnvio();
+  enviandoEm.add(chave);
+  atualizarCompositor();
+  const pend = adicionarPendente(chave, texto);
+  let falha = null;
+  try {
+    let resp = null;
+    let dado;
+    try {
+      const r = await pedir('/api/enviar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chave, texto }),
+      });
+      resp = { status: r.status, ok: r.ok };
+      try { dado = await r.json(); } catch (e) { dado = undefined; /* sem json: incerto, ver desfechoDoEnvio */ }
+    } catch (e) {
+      // O fetch caiu com o POST já saindo: o servidor pode ter mandado. resp fica null = incerto.
+    }
+    const fim = desfechoDoEnvio(resp, dado);
+    if (fim.tipo === 'ok') {
+      setTimeout(() => removerPendente(pend), 30000);
+    } else {
+      falha = { texto: fim.texto, incerto: fim.tipo === 'incerto' };
+    }
+    if ((fim.tipo === 'ok' || fim.tipo === 'incerto') && chat && chat.chave === chave) {
+      // Se saiu, a mensagem aparece na conversa (é onde o aviso de "incerto" manda conferir).
+      pollMensagens();
+      setTimeout(pollMensagens, 1500);
+    }
+  } finally {
+    enviandoEm.delete(chave);
+    if (falha) {
+      removerPendente(pend);
+      if (falha.incerto) {
+        // Pode ter saído: não volta sozinho para a caixa (evita mandar duas vezes); fica o botão "Recolocar texto".
+        avisosDeEnvio.set(chave, { texto: falha.texto, recolocar: texto });
+      } else {
+        avisosDeEnvio.set(chave, { texto: falha.texto });
+        devolverAoRascunho(chave, texto);
+      }
+      if (chat && chat.chave === chave) mostrarAvisoDeEnvio();
+      else avisar(`Envio para ${nomeDaConversa(chave)}: ${falha.texto}`, 8000);
+    }
+    atualizarCompositor();
+  }
+}
+
+/* =========================================================== lightbox */
+const luz = $('#luz');
+let focoAntesDaLuz = null;
+function abrirLuz(src, origem) {
+  focoAntesDaLuz = origem || document.activeElement;
+  $('#luz-img').src = src;
+  luz.hidden = false;
+  $('#app').inert = true;
+  $('#luz-fechar').focus();
+}
+function fecharLuz() {
+  if (luz.hidden) return;
+  luz.hidden = true;
+  $('#app').inert = false;
+  $('#luz-img').removeAttribute('src');
+  const volta = focoAntesDaLuz;
+  focoAntesDaLuz = null;
+  if (volta && volta.isConnected && typeof volta.focus === 'function') volta.focus();
+  else if (chat && !areaTexto.disabled) areaTexto.focus();
+}
+
+/* =========================================================== rotas (#c=chave) */
+function chaveDoHash() {
+  try { return new URLSearchParams(location.hash.slice(1)).get('c') || null; } catch (e) { return null; }
+}
+function rota() {
+  const c = chaveDoHash();
+  // Conversa trocada pelo endereço com a caixa em uso (um clique na lista ou no ← já tira o foco dela): pode ser
+  // uma página de fora mexendo no #. O texto fica guardado na conversa dele e a caixa perde o foco, para o próximo
+  // Enter não mandar nada na outra conversa. Nada é enviado por aqui.
+  if (chat && chat.chave !== c && document.activeElement === areaTexto && areaTexto.value.trim()) {
+    guardarRascunho();
+    areaTexto.blur();
+    avisar(`A conversa mudou. O que você escrevia ficou guardado em ${nomeDaConversa(chat.chave)}.`, 6000);
+  }
+  if (!c) { S.empurrou = false; if (chat) fecharConversa(); return; }
+  if (!chat || chat.chave !== c) abrirConversa(c);
+  else { $('#app').classList.add('aberto'); if (alvo) irParaAlvo(); }
+}
+function abrirPorClique(chave) {
+  const novo = '#c=' + enc(chave);
+  if (location.hash === novo) { rota(); return; }
+  S.empurrou = true;
+  location.hash = novo;
+}
+
+/* =========================================================== virada do dia ("Hoje"/"Ontem") */
+function checarDia() {
+  const hoje = diaChave(new Date());
+  if (hoje === S.hoje) return;
+  S.hoje = hoje;
+  for (const sep of corrente.querySelectorAll('.dia')) {
+    const span = sep.firstElementChild;
+    if (span) span.textContent = rotuloDoDia(dataDaChave(sep.dataset.dia));
+  }
+  if (S.modo === 'conversas') renderConversas(); else renderResultados();
+  marcarSelecionada();
+}
+
+/* =========================================================== eventos */
+let timerBusca = 0;
+$('#busca').addEventListener('input', (e) => {
+  clearTimeout(timerBusca);
+  timerBusca = setTimeout(() => {
+    S.q = e.target.value.trim();
+    if (S.modo === 'conversas') { S.conversasJson = ''; carregarConversas(); } else buscarMensagens();
+  }, 300);
+});
+$('#modo-conv').addEventListener('click', () => trocarModo('conversas'));
+$('#modo-msg').addEventListener('click', () => trocarModo('mensagens'));
+$('#voltar').addEventListener('click', () => {
+  if (S.empurrou) history.back();
+  else location.hash = '';
+});
+$('#novas').addEventListener('click', irProFim);
+caixaMsgs.addEventListener('scroll', () => {
+  if (!chat) return;
+  if (pertoDoFim()) $('#novas').hidden = true;
+  if (caixaMsgs.scrollTop < 80 && chat.carregou && !chat.fim) carregarAntigas();
+}, { passive: true });
+$('#compor').addEventListener('submit', (e) => { e.preventDefault(); enviar(); });
+areaTexto.addEventListener('input', () => {
+  crescer();
+  if (!chat) return;
+  if (areaTexto.value) rascunhos.set(chat.chave, areaTexto.value);
+  else rascunhos.delete(chat.chave);
+});
+areaTexto.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); enviar(); }
+});
+$('#luz-fechar').addEventListener('click', fecharLuz);
+luz.addEventListener('click', (e) => { if (e.target === luz) fecharLuz(); });
+/* Com a foto aberta, o foco fica nela: Tab não sai, Esc fecha. */
+document.addEventListener('keydown', (e) => {
+  if (luz.hidden) return;
+  if (e.key === 'Escape') { e.preventDefault(); fecharLuz(); }
+  else if (e.key === 'Tab') { e.preventDefault(); $('#luz-fechar').focus(); }
+});
+document.addEventListener('focusin', (e) => {
+  if (!luz.hidden && !luz.contains(e.target)) $('#luz-fechar').focus();
+});
+window.addEventListener('hashchange', rota);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  checarDia();
+  if (S.modo === 'conversas') carregarConversas();
+  pollMensagens();
+});
+
+/* =========================================================== partida e polling */
+carregarEstado();
+carregarConversas();
+rota();
+setInterval(carregarEstado, 10000);
+setInterval(() => { if (S.modo === 'conversas' && !document.hidden) carregarConversas(); }, 5000);
+setInterval(() => { if (!document.hidden) pollMensagens(); }, 3000);
+setInterval(checarDia, 60000);
+</script>
+</body>
+</html>
