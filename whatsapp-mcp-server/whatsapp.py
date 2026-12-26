@@ -7,8 +7,14 @@ import requests
 import json
 import audio
 
-MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
-WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
+MESSAGES_DB_PATH = os.environ.get(
+    "WHATSAPP_MESSAGES_DB_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db'),
+)
+WHATSAPP_API_BASE_URL = os.environ.get(
+    "WHATSAPP_API_BASE_URL",
+    "http://localhost:8080/api",
+)
 BRIDGE_ENV_PATH = os.environ.get(
     "WHATSAPP_BRIDGE_ENV",
     os.path.join(os.path.expanduser("~"), ".config", "whatsapp-bridge", "bridge.env"),
@@ -910,7 +916,7 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
             "chat_jid": chat_jid
         }
         
-        response = requests.post(url, json=payload, headers=_bridge_headers())
+        response = requests.post(url, json=payload, headers=_bridge_headers(), allow_redirects=False)
         
         if response.status_code == 200:
             result = response.json()

@@ -32,3 +32,38 @@ jobs:
 
       - name: Build
         run: go build -o /tmp/whatsapp-client .
+
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: 1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: whatsapp-bridge/go.mod
+          cache-dependency-path: whatsapp-bridge/go.sum
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python HTTP client
+        run: python -m pip install --quiet requests
+
+      - name: Run isolated bridge verification
+        env:
+          WHATSAPP_VERIFY_EVIDENCE_DIR: ${{ runner.temp }}/whatsapp-verify-evidence
+        run: .cursor/skills/verify-whatsapp-bridge/scripts/verify
+
+      - name: Upload verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-whatsapp-bridge-evidence
+          path: ${{ runner.temp }}/whatsapp-verify-evidence
+          if-no-files-found: error
