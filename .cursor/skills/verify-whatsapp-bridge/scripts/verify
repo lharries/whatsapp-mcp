@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Never route isolated loopback traffic through inherited proxy settings.
+unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+
+command -v go >/dev/null 2>&1 || { echo "ERROR: go is required for verification" >&2; exit 1; }
+
+if [ -n "${WHATSAPP_VERIFY_PYTHON:-}" ]; then
+  PYTHON_BIN="$WHATSAPP_VERIFY_PYTHON"
+elif [ -x "$REPO_ROOT/whatsapp-mcp-server/.venv/bin/python" ]; then
+  PYTHON_BIN="$REPO_ROOT/whatsapp-mcp-server/.venv/bin/python"
+else
+  PYTHON_BIN="$(command -v python3 || true)"
+fi
+if [ -z "$PYTHON_BIN" ] || [ ! -x "$PYTHON_BIN" ] || ! "$PYTHON_BIN" -c "import requests" >/dev/null 2>&1; then
+  echo "ERROR: Python 3 with 'requests' is required (install in whatsapp-mcp-server/.venv or set WHATSAPP_VERIFY_PYTHON)." >&2
+  exit 1
+fi
+
+RUN_ID="run-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+EVIDENCE_DIR="${WHATSAPP_VERIFY_EVIDENCE_DIR:-$REPO_ROOT/.verify-evidence}/$RUN_ID"
+mkdir -p "$EVIDENCE_DIR"
+EVIDENCE_DIR="$(cd "$EVIDENCE_DIR" && pwd)"
+
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/whatsapp-bridge-verify.XXXXXX")"
+SCRATCH="$(cd "$SCRATCH" && pwd)"
+mkdir -p "$SCRATCH/home" "$SCRATCH/store"
+
+case "$SCRATCH" in
+  "$REPO_ROOT"*|*"Library/Application Support/binny-whatsapp"*)
+    echo "ERROR: scratch dir must be outside repo and live app support: $SCRATCH" >&2
+    exit 1
+    ;;
+esac
+
+BRIDGE_PID=""
+BRIDGE_LOG="$SCRATCH/bridge.log"
+EXIT_STATUS=0
+
+cleanup() {
+  local rc=$?
+  if [ -n "$BRIDGE_PID" ]; then
+    local needed_kill=0 exited_early=0 wait_rc=0
+    if kill -0 "$BRIDGE_PID" 2>/dev/null; then
+      kill -TERM "$BRIDGE_PID" 2>/dev/null || true
+      for _ in $(seq 1 50); do kill -0 "$BRIDGE_PID" 2>/dev/null || break; sleep 0.1; done
+      if kill -0 "$BRIDGE_PID" 2>/dev/null; then needed_kill=1; kill -KILL "$BRIDGE_PID" 2>/dev/null || true; sleep 0.1; fi
+    else
+      exited_early=1
+    fi
+    wait "$BRIDGE_PID" 2>/dev/null || wait_rc=$?
+    if kill -0 "$BRIDGE_PID" 2>/dev/null; then echo "ERROR: failed to stop bridge PID $BRIDGE_PID" >&2; rc=1
+    elif [ "$rc" -eq 0 ] && [ "$exited_early" -eq 1 ]; then echo "ERROR: whatsapp-bridge PID $BRIDGE_PID exited early (exit=$wait_rc)" >&2; rc=1
+    elif [ "$rc" -eq 0 ] && [ "$needed_kill" -eq 1 ]; then echo "ERROR: whatsapp-bridge PID $BRIDGE_PID required SIGKILL" >&2; rc=1
+    elif [ "$rc" -eq 0 ] && [ "$wait_rc" -ne 0 ]; then echo "ERROR: whatsapp-bridge PID $BRIDGE_PID exited with status $wait_rc" >&2; rc=1
+    fi
+  fi
+  if [ -f "$BRIDGE_LOG" ] && ! cp "$BRIDGE_LOG" "$EVIDENCE_DIR/bridge.log"; then
+    echo "ERROR: failed to copy bridge.log to $EVIDENCE_DIR/bridge.log" >&2; rc=1
+  fi
+  rm -rf "$SCRATCH"
+  if [ "$rc" -eq 0 ]; then
+    for req in revision.txt bridge.log status.json db-pragmas.txt e2e-unittest.txt go-wal-test.txt go-wal-test.json; do
+      [ -s "$EVIDENCE_DIR/$req" ] || { echo "ERROR: required evidence file missing or empty: $EVIDENCE_DIR/$req" >&2; rc=1; }
+    done
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+
+HEAD_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo "unknown")"
+BUILD_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "verify-dev")"
+printf 'head_sha=%s\nbuild_commit=%s\nrun_id=%s\n' "$HEAD_SHA" "$BUILD_COMMIT" "$RUN_ID" > "$EVIDENCE_DIR/revision.txt"
+
+GO_GOCACHE="$(go env GOCACHE)"
+GO_GOMODCACHE="$(go env GOMODCACHE)"
+GO_GOPATH="$(go env GOPATH)"
+
+# 1. Build real whatsapp-bridge binary with buildCommit injected.
+(
+  cd "$REPO_ROOT/whatsapp-bridge"
+  unset GOFLAGS
+  CGO_ENABLED=1 go build -ldflags "-X main.buildCommit=${BUILD_COMMIT}" -o "$SCRATCH/whatsapp-bridge" .
+)
+
+# 2. Launch real bridge in isolated offline mode with distinct env vs file tokens.
+SYNTHETIC_ENV_TOKEN="verify-env-token-${RUN_ID}"
+SYNTHETIC_FILE_TOKEN="verify-file-token-${RUN_ID}"
+SYNTHETIC_BRIDGE_ENV="$SCRATCH/bridge.env"
+printf 'BRIDGE_TOKEN=%s\n' "$SYNTHETIC_FILE_TOKEN" > "$SYNTHETIC_BRIDGE_ENV"
+chmod 600 "$SYNTHETIC_BRIDGE_ENV"
+
+(
+  export HOME="$SCRATCH/home" WHATSAPP_STORE_DIR="$SCRATCH/store"
+  export WHATSAPP_PORT=0 WHATSAPP_OFFLINE=1
+  export BRIDGE_TOKEN="$SYNTHETIC_ENV_TOKEN" BRIDGE_TOKEN_MODE="enforce"
+  exec "$SCRATCH/whatsapp-bridge"
+) >"$BRIDGE_LOG" 2>&1 &
+BRIDGE_PID=$!
+
+LISTEN_URL=""
+for _ in $(seq 1 100); do
+  if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
+    echo "ERROR: whatsapp-bridge exited early during startup:" >&2; cat "$BRIDGE_LOG" >&2 || true; exit 1
+  fi
+  if [ -f "$BRIDGE_LOG" ]; then
+    LISTEN_URL="$(sed -n 's/.*REST API server listening on \(http:\/\/127\.0\.0\.1:[0-9][0-9]*\).*/\1/p' "$BRIDGE_LOG" 2>/dev/null | head -n 1)"
+    [ -n "$LISTEN_URL" ] && break
+  fi
+  sleep 0.1
+done
+[ -n "$LISTEN_URL" ] || { echo "ERROR: timed out waiting for listening URL" >&2; cat "$BRIDGE_LOG" >&2 || true; exit 1; }
+
+# 3. Run Python E2E suite (validates bridge identity before seeding, drives HTTP + SQLite WAL + whatsapp.py).
+HOME="$SCRATCH/home" \
+VERIFY_SCRATCH_DIR="$SCRATCH" \
+VERIFY_EVIDENCE_DIR="$EVIDENCE_DIR" \
+VERIFY_REPO_ROOT="$REPO_ROOT" \
+VERIFY_BASE_URL="$LISTEN_URL" \
+VERIFY_EXPECTED_COMMIT="$BUILD_COMMIT" \
+VERIFY_FILE_TOKEN="$SYNTHETIC_FILE_TOKEN" \
+WHATSAPP_STORE_DIR="$SCRATCH/store" \
+WHATSAPP_MESSAGES_DB_PATH="$SCRATCH/store/messages.db" \
+WHATSAPP_API_BASE_URL="${LISTEN_URL}/api" \
+WHATSAPP_BRIDGE_ENV="$SYNTHETIC_BRIDGE_ENV" \
+BRIDGE_TOKEN="$SYNTHETIC_ENV_TOKEN" \
+"$PYTHON_BIN" "$SCRIPT_DIR/verify_e2e.py" || EXIT_STATUS=$?
+
+# 4. Run required Go race tests (single source of truth in verify_e2e.py) and validate native JSON report.
+GO_TEST_PATTERN="$("$PYTHON_BIN" "$SCRIPT_DIR/verify_e2e.py" --go-test-pattern)"
+GO_RC=0
+(
+  cd "$REPO_ROOT/whatsapp-bridge"
+  unset GOFLAGS WHATSAPP_MESSAGES_DB_PATH WHATSAPP_BRIDGE_ENV WHATSAPP_API_BASE_URL WHATSAPP_PORT BRIDGE_TOKEN_MODE
+  export HOME="$SCRATCH/home" WHATSAPP_STORE_DIR="$SCRATCH/store" WHATSAPP_OFFLINE=1
+  export BRIDGE_TOKEN="$SYNTHETIC_ENV_TOKEN"
+  export GOCACHE="$GO_GOCACHE" GOMODCACHE="$GO_GOMODCACHE" GOPATH="$GO_GOPATH"
+  CGO_ENABLED=1 go test -count=1 -race -json -run "$GO_TEST_PATTERN" ./...
+) > "$EVIDENCE_DIR/go-wal-test.json" || GO_RC=$?
+
+"$PYTHON_BIN" "$SCRIPT_DIR/verify_e2e.py" --validate-go-json "$EVIDENCE_DIR/go-wal-test.json" "$EVIDENCE_DIR/go-wal-test.txt" || GO_RC=1
+[ "$GO_RC" -eq 0 ] || EXIT_STATUS=1
+
+echo "Verification finished (exit=$EXIT_STATUS). Evidence: $EVIDENCE_DIR"
+exit "$EXIT_STATUS"

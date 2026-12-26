@@ -1,0 +1,27 @@
+# Storage and MCP read paths
+
+Synthetic chats, messages, contacts, cached media, and vCard contact cards in `messages.db` are readable consistently through bridge HTTP endpoints and `whatsapp-mcp-server/whatsapp.py` functions (called directly; the MCP protocol server `main.py` is not launched).
+
+## Sub-features
+
+- `store-chats-messages`: `list_chats`, `get_chat`, `list_messages`, `get_message_context`, `get_last_interaction`, and `get_chats_with_context` read synthetic direct/group chats and messages.
+- `store-contacts`: `search_contacts` (excluding `@g.us`), `get_direct_chat_by_contact`, and `get_contact_chats` resolve synthetic contacts.
+- `store-vcard`: `POST /api/backfill-vcard` returns stored `vcard` rows (`already_stored`/`existing`) and `list_messages` surfaces the text; Go tests cover ingestion/upgrade.
+- `store-cached-media`: `POST /api/download` and `whatsapp.download_media()` (exercising `WHATSAPP_API_BASE_URL` over real HTTP) return cached files inside `$WHATSAPP_STORE_DIR`.
+
+## How to get to it (user POV)
+
+- `whatsapp-mcp-server/main.py` delegates to `whatsapp.py` read/HTTP functions; helpers call `POST /api/backfill-vcard` and `POST /api/download`.
+
+## Driving it with the verification harness
+
+Preconditions: Isolated offline bridge with seeded synthetic direct/group chats, messages, a `vcard` message, and a cached media file in `$WHATSAPP_STORE_DIR`.
+
+- **Chats, messages, contacts**: Call `whatsapp.list_chats()`, `get_chat()`, `list_messages(query=...)`, `get_message_context()`, `get_last_interaction()`, `search_contacts()`, `get_direct_chat_by_contact()`, `get_contact_chats()`, and `get_chats_with_context(only_incoming=True, context_messages=3)` -> exact message IDs, uniqueness, and limit (`<=3`) are asserted for unique `last_message_time` (`alice_jid`).
+- **Known defect (pinned, Phase 3)**: On `group_jid`, two messages share `last_message_time`, exposing a pre-existing `main` join bug in `whatsapp.py` `get_chats_with_context` (returns 6 duplicated rows and drops `msg-g1`). The harness pins this buggy output explicitly so it cannot pass silently and fails when Phase 3 fixes the query.
+- **vCard & cached media**: Assert `POST /api/backfill-vcard`, `POST /api/download`, `whatsapp.download_media()`, and Go tests `TestHandleMessageAndHistorySyncStoreContacts` and `TestStoreMessageVCardUpgradeAndProtection`.
+
+## Gotchas
+
+- Set `WHATSAPP_MESSAGES_DB_PATH` and `WHATSAPP_API_BASE_URL` before importing `whatsapp.py`; `list_messages()` returns a formatted string.
+- `get_chats_with_context(group_require_my_activity=True)` requires an `is_from_me = 1` group message within `group_activity_days` (default 7 days).
