@@ -1,5 +1,12 @@
 # WhatsApp MCP Project
 
+## Skills (slash commands)
+
+| Skill | Usage | What It Does |
+|-------|-------|-------------|
+| `/awaiting-reply` | `[--weeks N] [--draft]` | Find messages waiting for reply + deferred commitments |
+| `/padel-finder` | `[--days N] [--before HH:MM]` | Search padel groups for available matches |
+
 ## Git
 - Always push to the fork: `origin` = `https://github.com/binnybansal82/whatsapp-mcp.git`
 
@@ -46,3 +53,7 @@ Show results grouped by category (AWAITING REPLY vs DEFERRED), sorted by most re
 
 ## Locked chats
 Locked chats are automatically tracked in the DB (`chats.locked = 1`). Always exclude them from queries by adding `AND c.locked = 0` or equivalent.
+
+## Project-specific conventions
+- The MCP server stays thin — intelligence lives in Claude, not in the server code.
+- Always push to the fork: `origin` = `https://github.com/binnybansal82/whatsapp-mcp.git`

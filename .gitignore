@@ -1,1 +1,18 @@
+# Logs
 *.log
+
+# Local SQLite stores and databases
+store/
+store-india/
+store-sg/
+*.db
+*.db-wal
+*.db-shm
+
+# Built bridge binaries
+whatsapp-client*
+
+# Secrets, backups, and local tooling
+.env
+*.bak*
+.claude/settings.local.json
