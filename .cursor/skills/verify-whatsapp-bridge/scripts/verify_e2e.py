@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import errno
 import io
 import json
 import os
@@ -33,6 +34,7 @@ REQUIRED_E2E_TESTS = frozenset({
     "test_04_storage_and_read_paths_bridge_and_mcp",
     "test_05_locked_chat_exclusion",
     "test_06_media_staging_lid_alias_and_account_binding",
+    "test_07_graceful_shutdown",
 })
 
 REQUIRED_GO_TESTS = frozenset({
@@ -61,12 +63,25 @@ REQUIRED_GO_TESTS = frozenset({
     "TestOfflineNilClientGuardsDoNotPanic",
     "TestMigrateLidJIDAtomicAndLockPreserving",
     "TestSendHandlerRecordsMessageAndDeduplicatesEcho",
+    "TestSendHandlerReconcilesLockedLIDAndPropagatesMigrationFailure",
+    "TestHistorySyncReconcilesUnmappedLIDOutboundSend",
+    "TestLiveMessageReconcileFailureAbortsWriteAndMasksLogs",
     "TestSQLiteBusyRetryOnRemainingWrites",
     "TestSQLiteBusyRetryOnRemainingWrites/UpdateChatName",
     "TestSQLiteBusyRetryOnRemainingWrites/SetChatLocked",
     "TestSQLiteBusyRetryOnRemainingWrites/StoreMediaInfo",
     "TestSQLiteBusyRetryOnRemainingWrites/MigrateLidJID",
     "TestOpenWhatsAppSessionStoreEnablesWALAndBusyTimeout",
+    "TestShutdownBridgeOrderAndCleanup",
+    "TestRequestHistorySyncCancelsPromptlyOnShutdown",
+    "TestRefetchCaptionExitsPromptlyOnContextCancel",
+    "TestShutdownBridgeCancelsSlowHandlerOnDrainTimeout",
+    "TestConsumePairingQRContextExitsOnCancel",
+    "TestHandleHistorySyncContextCancelsBetweenConversations",
+    "TestConnectionLifetimePreservesStartupCancelAndSurvivesHTTPDrain",
+    "TestSendHandlerSurvivesCallerDisconnect",
+    "TestSendHandlerCancelsOnForcedShutdown",
+    "TestDownloadHandlerCancelsOnForcedShutdown",
 })
 
 
@@ -245,7 +260,7 @@ def _seed_synthetic_data(db_path: str, store_dir: str) -> dict[str, str]:
                 msg("msg-media", seed["alice_jid"], "15550100101", "Cached file caption", 8, mtype="document", fname="cached_note.txt"),
                 msg("msg-a3", seed["alice_jid"], "15550100101", "Follow up question from Alice", 5),
                 msg("msg-b1", seed["bob_jid"], "15550100202", "Hello from Bob", 20),
-                # Shared latest timestamp (10m ago) on group_jid exposes the pre-existing main join bug.
+                # Shared latest timestamp (10m ago) on group_jid verifies tied-timestamp deduplication.
                 msg("msg-g1", seed["group_jid"], "self-user", "Count me in for padel", 20, from_me=1),
                 msg("msg-g2", seed["group_jid"], "15550100202", "Court booked at 7pm", 10),
                 msg("msg-g-locksender", seed["group_jid"], seed["locked_jid"], "Group update from locked contact", 10),
@@ -288,12 +303,10 @@ def _seed_synthetic_data(db_path: str, store_dir: str) -> dict[str, str]:
 class BridgeVerificationTests(unittest.TestCase):
     env: dict[str, str] = {}
     wa = None
-    known_defects: list[str] = []
 
     @classmethod
     def setUpClass(cls) -> None:
         # Validate bridge identity strictly before seeding DB or sending any POST.
-        cls.known_defects = []
         cls.status_body = _wait_and_verify_bridge(
             cls.env["base_url"],
             cls.env["expected_commit"],
@@ -463,14 +476,36 @@ class BridgeVerificationTests(unittest.TestCase):
 
         # Verify padel read-only tools succeed on a DB without a padel_config table.
         import padel as padel_mod
-        padel_matches = padel_mod.find_padel_matches("2026-12-26", "2026-12-27")
-        self.assertIsInstance(padel_matches, list)
-        self.assertFalse(any(isinstance(m, dict) and "error" in m for m in padel_matches), padel_matches)
-        padel_groups = padel_mod.discover_padel_groups()
-        self.assertIsInstance(padel_groups, dict)
-        self.assertNotIn("error", padel_groups, padel_groups)
-        self.assertIn("known_groups", padel_groups)
-        self.assertIn("new_groups", padel_groups)
+        no_cfg_db = pathlib.Path(self.env["scratch"]) / "no-padel-config.db"
+        nc_conn = sqlite3.connect(str(no_cfg_db))
+        try:
+            nc_conn.executescript("""
+                CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TIMESTAMP, locked BOOLEAN DEFAULT 0);
+                CREATE TABLE messages (
+                    id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TIMESTAMP,
+                    is_from_me BOOLEAN, media_type TEXT, filename TEXT, url TEXT,
+                    media_key BLOB, file_sha256 BLOB, file_enc_sha256 BLOB, file_length INTEGER,
+                    PRIMARY KEY (id, chat_jid)
+                );
+            """)
+            nc_conn.commit()
+        finally:
+            nc_conn.close()
+        orig_padel_db = self.wa.MESSAGES_DB_PATH
+        try:
+            self.wa.MESSAGES_DB_PATH = str(no_cfg_db)
+            padel_matches = padel_mod.find_padel_matches(
+                self.seed["tomorrow_iso"], self.seed["tomorrow_iso"]
+            )
+            self.assertIsInstance(padel_matches, list)
+            self.assertFalse(any(isinstance(m, dict) and "error" in m for m in padel_matches), padel_matches)
+            padel_groups = padel_mod.discover_padel_groups()
+            self.assertIsInstance(padel_groups, dict)
+            self.assertNotIn("error", padel_groups, padel_groups)
+            self.assertIn("known_groups", padel_groups)
+            self.assertIn("new_groups", padel_groups)
+        finally:
+            self.wa.MESSAGES_DB_PATH = orig_padel_db
 
         # Deterministic WAL overlap: hold a real SQLite write transaction open while
         # Python MCP reads and bridge HTTP reads (/api/backfill-vcard, /api/download) complete.
@@ -489,11 +524,31 @@ class BridgeVerificationTests(unittest.TestCase):
                 chats_during_write = self.wa.list_chats(limit=20)
                 bob_msgs_during_write = self.wa.list_messages(chat_jid=self.seed["bob_jid"], include_context=False)
                 uncommitted_query = self.wa.list_messages(query="wal-held-content", include_context=False)
-            self.assertNotIn("Database error:", wal_stdout.getvalue(), f"MCP swallowed sqlite3.Error: {wal_stdout.getvalue()!r}")
+                padel_matches_during_write = padel_mod.find_padel_matches(
+                    self.seed["tomorrow_iso"], self.seed["tomorrow_iso"]
+                )
+                padel_groups_during_write = padel_mod.discover_padel_groups(lookback_days=7)
+            self.assertNotIn("Database error", wal_stdout.getvalue(), f"MCP swallowed sqlite3.Error: {wal_stdout.getvalue()!r}")
             self.assertGreaterEqual(len(chats_during_write), 3)
             self.assertIn("Hello from Bob", bob_msgs_during_write)
             self.assertNotIn("wal-held-content", bob_msgs_during_write)
             self.assertNotIn("wal-held-content", uncommitted_query)
+            self.assertIsInstance(padel_matches_during_write, list)
+            self.assertFalse(
+                any(isinstance(m, dict) and "error" in m for m in padel_matches_during_write),
+                padel_matches_during_write,
+            )
+            self.assertIn("UNLOCKED SYNTH CLUB", {m.get("venue") for m in padel_matches_during_write})
+            self.assertIsInstance(padel_groups_during_write, dict)
+            self.assertNotIn("error", padel_groups_during_write, padel_groups_during_write)
+            self.assertIn(
+                self.seed["unlocked_padel_group"],
+                {g["jid"] for g in padel_groups_during_write["known_groups"]},
+            )
+            self.assertIn(
+                self.seed["unlocked_padel_discover_group"],
+                {g["jid"] for g in padel_groups_during_write["new_groups"]},
+            )
             self._assert_stored_vcard()
             self._assert_cached_download()
             writer.execute("COMMIT")
@@ -659,12 +714,17 @@ class BridgeVerificationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.wa.get_message_context("msg-lock1", before=1, after=1)
 
+            unlocked_sender_name = self.wa.get_sender_name(self.seed["alice_jid"])
+            locked_sender_name = self.wa.get_sender_name(locked_jid)
             padel_matches = padel_mod.find_padel_matches(
                 self.seed["tomorrow_iso"], self.seed["tomorrow_iso"]
             )
             padel_groups = padel_mod.discover_padel_groups(lookback_days=7)
 
-        self.assertNotIn("Database error:", stdout_buf.getvalue(), f"MCP swallowed sqlite3.Error: {stdout_buf.getvalue()!r}")
+        self.assertNotIn("Database error", stdout_buf.getvalue(), f"MCP swallowed sqlite3.Error: {stdout_buf.getvalue()!r}")
+        self.assertEqual(unlocked_sender_name, "Alice Synthetic")
+        self.assertEqual(locked_sender_name, locked_jid)
+        self.assertNotIn("Locked Vault Contact", locked_sender_name)
         for present, absent, observed in [
             (self.seed["alice_jid"], locked_jid, listed_jids),
             (self.seed["unlocked_sentinel"], sentinel, broad_msgs),
@@ -833,24 +893,42 @@ class BridgeVerificationTests(unittest.TestCase):
             sconn.close()
 
         orig_db = self.wa.MESSAGES_DB_PATH
+        alias_stdout = io.StringIO()
         try:
             self.wa.MESSAGES_DB_PATH = str(alias_msg_db)
-            self.assertIsNotNone(self.wa.get_chat(ctrl_pn))
-            self.assertIsNone(self.wa.get_chat(alias_pn))
-            self.assertIsNotNone(self.wa.get_direct_chat_by_contact("15550100801"))
-            self.assertIsNone(self.wa.get_direct_chat_by_contact("15550100802"))
-            self.assertIn("UNLOCKED_CTRL", self.wa.get_last_interaction(ctrl_pn))
-            self.assertIsNone(self.wa.get_last_interaction(alias_pn))
-            self.assertEqual(self.wa.get_message_context("m-ctrl-1").message.id, "m-ctrl-1")
-            with self.assertRaises(ValueError):
-                self.wa.get_message_context("m-alias-pn-1")
-            broad = self.wa.list_messages(query="ALIAS_SHARED_TOK", include_context=False)
-            self.assertIn("UNLOCKED_CTRL", broad)
-            self.assertNotIn("LOCKED_ALIAS_SECRET", broad)
-            listed = {c.jid for c in self.wa.list_chats(limit=20)}
-            self.assertIn(ctrl_pn, listed)
-            self.assertNotIn(alias_pn, listed)
-            self.assertNotIn(alias_lid, listed)
+            with contextlib.redirect_stdout(alias_stdout):
+                self.assertIsNotNone(self.wa.get_chat(ctrl_pn))
+                self.assertIsNone(self.wa.get_chat(alias_pn))
+                self.assertIsNotNone(self.wa.get_direct_chat_by_contact("15550100801"))
+                self.assertIsNone(self.wa.get_direct_chat_by_contact("15550100802"))
+                self.assertIn("UNLOCKED_CTRL", self.wa.get_last_interaction(ctrl_pn))
+                self.assertIsNone(self.wa.get_last_interaction(alias_pn))
+                self.assertEqual(self.wa.get_message_context("m-ctrl-1").message.id, "m-ctrl-1")
+                with self.assertRaises(ValueError):
+                    self.wa.get_message_context("m-alias-pn-1")
+                broad = self.wa.list_messages(query="ALIAS_SHARED_TOK", include_context=False)
+                self.assertIn("UNLOCKED_CTRL", broad)
+                self.assertNotIn("LOCKED_ALIAS_SECRET", broad)
+                listed = {c.jid for c in self.wa.list_chats(limit=20)}
+                self.assertIn(ctrl_pn, listed)
+                self.assertNotIn(alias_pn, listed)
+                self.assertNotIn(alias_lid, listed)
+                searched = {c.jid for c in self.wa.search_contacts("Alias")}
+                self.assertIn(ctrl_pn, searched)
+                self.assertNotIn(alias_pn, searched)
+                self.assertNotIn(alias_lid, searched)
+                self.assertEqual({c.jid for c in self.wa.get_contact_chats(ctrl_pn)}, {ctrl_pn})
+                self.assertEqual(self.wa.get_contact_chats(alias_pn), [])
+                self.assertEqual(self.wa.get_sender_name(ctrl_pn), "Alias Unlocked Control")
+                alias_sender_name = self.wa.get_sender_name(alias_pn)
+                self.assertEqual(alias_sender_name, alias_pn)
+                self.assertNotIn("Alias PN Row Unlocked", alias_sender_name)
+                self.assertNotIn("Alias LID Row Locked", alias_sender_name)
+                ctx_alias = {c["jid"] for c in self.wa.get_chats_with_context(limit=20)}
+                self.assertIn(ctrl_pn, ctx_alias)
+                self.assertNotIn(alias_pn, ctx_alias)
+                self.assertNotIn(alias_lid, ctx_alias)
+            self.assertNotIn("Database error", alias_stdout.getvalue(), alias_stdout.getvalue())
         finally:
             self.wa.MESSAGES_DB_PATH = orig_db
 
@@ -1078,6 +1156,65 @@ class BridgeVerificationTests(unittest.TestCase):
             else:
                 os.environ["WHATSAPP_ACCOUNT"] = saved_acct
 
+    def test_07_graceful_shutdown(self) -> None:
+        sd_dir = pathlib.Path(self.env["scratch"]) / "shutdown-store"
+        sd_dir.mkdir(parents=True, exist_ok=True)
+        sd_log = pathlib.Path(self.env["evidence"]) / "shutdown.log"
+        sd_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": os.environ["HOME"],
+            "WHATSAPP_STORE_DIR": str(sd_dir),
+            "WHATSAPP_PORT": "0",
+            "WHATSAPP_OFFLINE": "1",
+            "BRIDGE_TOKEN": self.env["token"],
+        }
+        with open(sd_log, "w", encoding="utf-8") as log_fh:
+            proc = subprocess.Popen([self.env["bridge_bin"]], env=sd_env, stdout=log_fh, stderr=subprocess.STDOUT)
+        try:
+            sd_url = ""
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"shutdown bridge exited early ({proc.returncode}): {sd_log.read_text(encoding='utf-8')}")
+                for line in sd_log.read_text(encoding="utf-8").splitlines():
+                    marker = "REST API server listening on "
+                    if marker in line:
+                        sd_url = line.split(marker, 1)[1].strip()
+                        break
+                if sd_url:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(sd_url.startswith("http://127.0.0.1:"), f"missing shutdown URL: {sd_log.read_text(encoding='utf-8')}")
+            _wait_and_verify_bridge(sd_url, self.env["expected_commit"], expect_identity_configured=False)
+
+            proc.terminate()
+            rc = proc.wait(timeout=7)
+            self.assertEqual(rc, 0, f"graceful SIGTERM shutdown exited with {rc}: {sd_log.read_text(encoding='utf-8')}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        with self.assertRaises((ConnectionRefusedError, urllib.error.URLError)) as refused_cm:
+            _http_request("GET", f"{sd_url}/api/status", timeout=2.0)
+        exc = refused_cm.exception
+        if isinstance(exc, urllib.error.URLError):
+            reason = exc.reason
+            self.assertTrue(
+                isinstance(reason, ConnectionRefusedError) or getattr(reason, "errno", None) == errno.ECONNREFUSED,
+                f"expected ECONNREFUSED after shutdown, got URLError(reason={reason!r})",
+            )
+
+        sd_db = sd_dir / "messages.db"
+        self.assertTrue(sd_db.is_file(), "shutdown bridge must initialize messages.db")
+        conn = sqlite3.connect(str(sd_db), timeout=5.0, isolation_level=None)
+        try:
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("ROLLBACK")
+        finally:
+            conn.close()
+
 
 def _validate_go_json(json_path: str, txt_out: str) -> int:
     all_lines: list[str] = []
@@ -1126,8 +1263,6 @@ def main() -> int:
     buf = io.StringIO()
     result = unittest.TextTestRunner(stream=buf, verbosity=2).run(suite)
     report_text = buf.getvalue()
-    if BridgeVerificationTests.known_defects:
-        report_text += "\n" + "\n".join(BridgeVerificationTests.known_defects) + "\n"
     print(report_text, end="")
     pathlib.Path(env["evidence"], "e2e-unittest.txt").write_text(report_text, encoding="utf-8")
 

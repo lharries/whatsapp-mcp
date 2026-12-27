@@ -47,6 +47,7 @@ Artifacts are written to a fresh per-run subdirectory under `.verify-evidence/<r
 
 - `revision.txt`: git HEAD SHA, build commit, and run ID.
 - `bridge.log`: stdout/stderr of the isolated `whatsapp-bridge` process.
+- `shutdown.log`: stdout/stderr of the dedicated graceful-shutdown `whatsapp-bridge` process.
 - `status.json`: captured `GET /api/status` JSON body.
 - `db-pragmas.txt`: `journal_mode`, table schema, and `messages.db` path.
 - `e2e-unittest.txt`: native Python `unittest` text report.
@@ -54,7 +55,7 @@ Artifacts are written to a fresh per-run subdirectory under `.verify-evidence/<r
 
 ## Cleanup
 
-An `EXIT` trap sends `SIGTERM` only to the started `$BRIDGE_PID` (never `pkill`/`killall`), escalates to `SIGKILL` after 5 s (failing the run if needed or if the bridge exited early/non-zero), copies `bridge.log` into the evidence dir (failing on copy error), removes `$SCRATCH`, and verifies all required evidence files are non-empty.
+An `EXIT` trap sends `SIGTERM` only to the started `$BRIDGE_PID` (never `pkill`/`killall`), escalates to `SIGKILL` after 7 s (for the verifier's idle synthetic offline bridge, failing the run if needed or if the bridge exited early/non-zero), copies `bridge.log` into the evidence dir (failing on copy error), removes `$SCRATCH`, and verifies all required evidence files are non-empty.
 
 ## Helpers
 
