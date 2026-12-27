@@ -17,6 +17,8 @@ Run the single executable verification entry point (no required subcommands):
 .cursor/skills/verify-whatsapp-bridge/scripts/verify
 ```
 
+In a fresh git worktree (where gitignored `whatsapp-mcp-server/.venv/` is absent and system `python3` may lack `requests`), create a local venv (`python3 -m venv whatsapp-mcp-server/.venv && whatsapp-mcp-server/.venv/bin/pip install requests`) or pass `WHATSAPP_VERIFY_PYTHON=<python-with-requests>` explicitly. Never probe other repo checkouts for a venv.
+
 It builds `whatsapp-bridge` with `-ldflags "-X main.buildCommit=<short-sha>"` into a fresh scratch dir and launches it with `WHATSAPP_OFFLINE=1`, `WHATSAPP_PORT=0`, `WHATSAPP_STORE_DIR="$SCRATCH/store"`, `HOME="$SCRATCH/home"`, and `BRIDGE_TOKEN_MODE="enforce"`.
 
 Ready means both:
