@@ -251,11 +251,7 @@ func (store *MessageStore) Close() error {
 	return store.db.Close()
 }
 
-// Store a chat in the database
-func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
-	return store.retrySQLiteBusy(func() error {
-		_, err := store.db.Exec(
-			`INSERT INTO chats (jid, name, last_message_time, locked) VALUES (?, ?, ?, 0)
+const upsertChatSQL = `INSERT INTO chats (jid, name, last_message_time, locked) VALUES (?, ?, ?, 0)
 		 ON CONFLICT(jid) DO UPDATE SET
 		   name = excluded.name,
 		   last_message_time = CASE
@@ -268,28 +264,114 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 		       END
 		     WHEN excluded.last_message_time > chats.last_message_time THEN excluded.last_message_time
 		     ELSE chats.last_message_time
-		   END`,
-			jid, name, lastMessageTime,
+		   END`
+
+const upsertMessageSQL = `INSERT INTO messages
+		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id, chat_jid) DO UPDATE SET
+			content = CASE
+				WHEN (messages.content IS NULL OR messages.content = '')
+					AND excluded.content IS NOT NULL
+					AND excluded.content != ''
+				THEN excluded.content
+				WHEN (messages.media_type IS NULL OR messages.media_type = '')
+					AND trim(coalesce(messages.content, '')) != ''
+					AND excluded.media_type = 'vcard'
+					AND length(excluded.content) > 13 + length(trim(messages.content))
+					AND lower(substr(excluded.content, 1, 13 + length(trim(messages.content)))) =
+						lower('[Contact] ' || trim(messages.content) || ' | ')
+				THEN excluded.content
+				ELSE messages.content
+			END,
+			media_type = CASE
+				WHEN (messages.media_type IS NULL OR messages.media_type = '')
+					AND trim(coalesce(messages.content, '')) != ''
+					AND excluded.media_type = 'vcard'
+					AND length(excluded.content) > 13 + length(trim(messages.content))
+					AND lower(substr(excluded.content, 1, 13 + length(trim(messages.content)))) =
+						lower('[Contact] ' || trim(messages.content) || ' | ')
+				THEN excluded.media_type
+				ELSE messages.media_type
+			END,
+			sender = CASE
+				WHEN (messages.sender IS NULL OR messages.sender = ''
+					OR (messages.chat_jid LIKE '%@g.us'
+						AND messages.sender = substr(messages.chat_jid, 1, instr(messages.chat_jid, '@') - 1)))
+					AND excluded.sender IS NOT NULL
+					AND excluded.sender != ''
+					AND NOT (messages.chat_jid LIKE '%@g.us'
+						AND excluded.sender = substr(messages.chat_jid, 1, instr(messages.chat_jid, '@') - 1))
+				THEN excluded.sender
+				ELSE messages.sender
+			END`
+
+// Store a chat in the database
+func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
+	return store.retrySQLiteBusy(func() error {
+		_, err := store.db.Exec(upsertChatSQL, jid, name, lastMessageTime)
+		return err
+	})
+}
+
+// StoreChatAndMessage atomically upserts a chat and its message in one transaction.
+func (store *MessageStore) StoreChatAndMessage(
+	chatJID, chatName string,
+	id, sender, content string, timestamp time.Time, isFromMe bool,
+	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64,
+) error {
+	if content == "" && mediaType == "" {
+		return nil
+	}
+	return store.retrySQLiteBusy(func() error {
+		tx, err := store.db.Begin()
+		if err != nil {
+			return fmt.Errorf("begin store chat+message tx: %w", err)
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+
+		if _, err := tx.Exec(upsertChatSQL, chatJID, chatName, timestamp); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(
+			upsertMessageSQL,
+			id, chatJID, sender, content, timestamp, isFromMe,
+			mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
+		); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	})
+}
+
+func (store *MessageStore) UpdateChatName(jid, name string) error {
+	return store.retrySQLiteBusy(func() error {
+		_, err := store.db.Exec(
+			"UPDATE chats SET name = ? WHERE jid = ?",
+			name, jid,
 		)
 		return err
 	})
 }
 
-func (store *MessageStore) UpdateChatName(jid, name string) error {
-	_, err := store.db.Exec(
-		"UPDATE chats SET name = ? WHERE jid = ?",
-		name, jid,
-	)
-	return err
-}
-
 func (store *MessageStore) SetChatLocked(jid string, locked bool) error {
-	_, err := store.db.Exec(
-		`INSERT INTO chats (jid, locked) VALUES (?, ?)
+	return store.retrySQLiteBusy(func() error {
+		_, err := store.db.Exec(
+			`INSERT INTO chats (jid, locked) VALUES (?, ?)
 		 ON CONFLICT(jid) DO UPDATE SET locked = excluded.locked`,
-		jid, locked,
-	)
-	return err
+			jid, locked,
+		)
+		return err
+	})
 }
 
 // resolveToPN maps a @lid JID to the phone-number JID when the mapping exists.
@@ -348,45 +430,7 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 
 	return store.retrySQLiteBusy(func() error {
 		_, err := store.db.Exec(
-			`INSERT INTO messages
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id, chat_jid) DO UPDATE SET
-			content = CASE
-				WHEN (messages.content IS NULL OR messages.content = '')
-					AND excluded.content IS NOT NULL
-					AND excluded.content != ''
-				THEN excluded.content
-				WHEN (messages.media_type IS NULL OR messages.media_type = '')
-					AND trim(coalesce(messages.content, '')) != ''
-					AND excluded.media_type = 'vcard'
-					AND length(excluded.content) > 13 + length(trim(messages.content))
-					AND lower(substr(excluded.content, 1, 13 + length(trim(messages.content)))) =
-						lower('[Contact] ' || trim(messages.content) || ' | ')
-				THEN excluded.content
-				ELSE messages.content
-			END,
-			media_type = CASE
-				WHEN (messages.media_type IS NULL OR messages.media_type = '')
-					AND trim(coalesce(messages.content, '')) != ''
-					AND excluded.media_type = 'vcard'
-					AND length(excluded.content) > 13 + length(trim(messages.content))
-					AND lower(substr(excluded.content, 1, 13 + length(trim(messages.content)))) =
-						lower('[Contact] ' || trim(messages.content) || ' | ')
-				THEN excluded.media_type
-				ELSE messages.media_type
-			END,
-			sender = CASE
-				WHEN (messages.sender IS NULL OR messages.sender = ''
-					OR (messages.chat_jid LIKE '%@g.us'
-						AND messages.sender = substr(messages.chat_jid, 1, instr(messages.chat_jid, '@') - 1)))
-					AND excluded.sender IS NOT NULL
-					AND excluded.sender != ''
-					AND NOT (messages.chat_jid LIKE '%@g.us'
-						AND excluded.sender = substr(messages.chat_jid, 1, instr(messages.chat_jid, '@') - 1))
-				THEN excluded.sender
-				ELSE messages.sender
-			END`,
+			upsertMessageSQL,
 			id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
 		)
 		return err
@@ -496,9 +540,111 @@ type SendMessageRequest struct {
 	MediaPath string `json:"media_path,omitempty"`
 }
 
-// Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
-	if client == nil || !client.IsConnected() {
+// sendClient abstracts the WhatsApp client operations needed to send and record
+// outbound messages so /api/send persistence can be tested without a live session.
+type sendClient interface {
+	IsConnected() bool
+	Upload(ctx context.Context, plaintext []byte, appInfo whatsmeow.MediaType) (whatsmeow.UploadResponse, error)
+	SendMessage(ctx context.Context, to types.JID, message *waProto.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
+	ResolveChatJID(jid types.JID) types.JID
+	LookupLIDForPN(pn types.JID) (types.JID, bool)
+	SelfUser() string
+	LookupChatName(messageStore *MessageStore, jid types.JID, chatJID, sender string) string
+}
+
+type whatsmeowSendClient struct {
+	client *whatsmeow.Client
+}
+
+func (w whatsmeowSendClient) IsConnected() bool {
+	return w.client != nil && w.client.IsConnected()
+}
+
+func (w whatsmeowSendClient) Upload(ctx context.Context, plaintext []byte, appInfo whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+	return w.client.Upload(ctx, plaintext, appInfo)
+}
+
+func (w whatsmeowSendClient) SendMessage(ctx context.Context, to types.JID, message *waProto.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	return w.client.SendMessage(ctx, to, message, extra...)
+}
+
+func (w whatsmeowSendClient) ResolveChatJID(jid types.JID) types.JID {
+	return resolveToPN(w.client, jid)
+}
+
+func (w whatsmeowSendClient) LookupLIDForPN(pn types.JID) (types.JID, bool) {
+	if w.client == nil || w.client.Store == nil || w.client.Store.LIDs == nil {
+		return types.JID{}, false
+	}
+	lid, err := w.client.Store.LIDs.GetLIDForPN(context.Background(), pn)
+	if err != nil || lid.IsEmpty() {
+		return types.JID{}, false
+	}
+	return lid, true
+}
+
+func (w whatsmeowSendClient) SelfUser() string {
+	if w.client != nil && w.client.Store != nil && w.client.Store.ID != nil {
+		return w.client.Store.ID.User
+	}
+	return ""
+}
+
+func (w whatsmeowSendClient) LookupChatName(messageStore *MessageStore, jid types.JID, chatJID, sender string) string {
+	return GetChatName(w.client, messageStore, jid, chatJID, nil, sender, waLog.Noop)
+}
+
+func recordSentMessage(sc sendClient, messageStore *MessageStore, recipientJID types.JID, sendResp whatsmeow.SendResponse, msg *waProto.Message) error {
+	if messageStore == nil {
+		return nil
+	}
+	msgID := string(sendResp.ID)
+	if msgID == "" {
+		return errors.New("send response missing message ID")
+	}
+
+	resolvedChat := sc.ResolveChatJID(recipientJID)
+	chatJID := resolvedChat.String()
+	if err := reconcileLidAlias(messageStore, recipientJID, resolvedChat, sc.LookupLIDForPN, nil); err != nil {
+		return fmt.Errorf("reconcile alias for %s: %w", maskJID(chatJID), err)
+	}
+	sender := sc.SelfUser()
+	ts := sendResp.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+
+	chatName := sc.LookupChatName(messageStore, resolvedChat, chatJID, resolvedChat.User)
+	content := extractTextContent(msg)
+	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg)
+	if err := messageStore.StoreChatAndMessage(
+		chatJID,
+		chatName,
+		msgID,
+		sender,
+		content,
+		ts,
+		true,
+		mediaType,
+		filename,
+		url,
+		mediaKey,
+		fileSHA256,
+		fileEncSHA256,
+		fileLength,
+	); err != nil {
+		return fmt.Errorf("store sent message %s for %s: %w", msgID, maskJID(chatJID), err)
+	}
+	return nil
+}
+
+// Function to send a WhatsApp message and record it in messages.db.
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string) (bool, string) {
+	return sendWhatsAppMessageWithClient(whatsmeowSendClient{client: client}, messageStore, recipient, message, mediaPath)
+}
+
+func sendWhatsAppMessageWithClient(sc sendClient, messageStore *MessageStore, recipient string, message string, mediaPath string) (bool, string) {
+	if sc == nil || !sc.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
 
@@ -600,7 +746,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		}
 
 		// Upload media to WhatsApp servers
-		resp, err := client.Upload(context.Background(), mediaData, mediaType)
+		resp, err := sc.Upload(context.Background(), mediaData, mediaType)
 		if err != nil {
 			return false, fmt.Sprintf("Error uploading media: %v", err)
 		}
@@ -681,10 +827,15 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	sendResp, err := sc.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
+	}
+
+	if err := recordSentMessage(sc, messageStore, recipientJID, sendResp, msg); err != nil {
+		fmt.Printf("Warning: sent message id=%s to=%s but failed to record locally: %v\n", sendResp.ID, maskJID(recipient), err)
+		return true, fmt.Sprintf("Message sent to %s (warning: failed to persist locally)", recipient)
 	}
 
 	return true, fmt.Sprintf("Message sent to %s", recipient)
@@ -1105,6 +1256,40 @@ func messageFieldNames(msg *waProto.Message) string {
 	return strings.Join(names, ",")
 }
 
+// reconcileLidAlias atomically merges any pre-existing @lid chat/messages into
+// the canonical @s.whatsapp.net chat once a verified LID-to-PN mapping is known.
+func reconcileLidAlias(
+	messageStore *MessageStore,
+	rawChat, resolvedChat types.JID,
+	lookupLID func(types.JID) (types.JID, bool),
+	logger waLog.Logger,
+) error {
+	if messageStore == nil {
+		return nil
+	}
+	pnJID := resolvedChat.String()
+	if rawChat.Server == "lid" && resolvedChat.Server == "s.whatsapp.net" && rawChat.String() != pnJID {
+		if err := messageStore.MigrateLidJID(rawChat.String(), pnJID); err != nil {
+			if logger != nil {
+				logger.Warnf("Failed to reconcile @lid alias %s -> %s: %v", maskJID(rawChat.String()), maskJID(pnJID), err)
+			}
+			return err
+		}
+		return nil
+	}
+	if resolvedChat.Server == "s.whatsapp.net" && lookupLID != nil {
+		if lid, ok := lookupLID(resolvedChat); ok && !lid.IsEmpty() && lid.Server == "lid" {
+			if err := messageStore.MigrateLidJID(lid.String(), pnJID); err != nil {
+				if logger != nil {
+					logger.Warnf("Failed to reconcile @lid alias %s -> %s: %v", maskJID(lid.String()), maskJID(pnJID), err)
+				}
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // Handle regular incoming messages with media support
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
 	// Save message to database. Always store under the phone JID so lock
@@ -1113,6 +1298,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	chatJID := chat.String()
 	var selfUser string
 	var lookupPN func(types.JID) (types.JID, bool)
+	var lookupLID func(types.JID) (types.JID, bool)
 	if client != nil && client.Store != nil {
 		if client.Store.ID != nil {
 			selfUser = client.Store.ID.User
@@ -1125,7 +1311,17 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 				}
 				return pn, true
 			}
+			lookupLID = func(pn types.JID) (types.JID, bool) {
+				lid, err := client.Store.LIDs.GetLIDForPN(context.Background(), pn)
+				if err != nil || lid.IsEmpty() {
+					return types.JID{}, false
+				}
+				return lid, true
+			}
 		}
+	}
+	if err := reconcileLidAlias(messageStore, msg.Info.Chat, chat, lookupLID, logger); err != nil {
+		return
 	}
 	sender := resolveLiveSender(
 		msg.Info.IsFromMe,
@@ -1220,11 +1416,13 @@ type DownloadMediaResponse struct {
 
 // Store additional media info in the database
 func (store *MessageStore) StoreMediaInfo(id, chatJID, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
-	_, err := store.db.Exec(
-		"UPDATE messages SET url = ?, media_key = ?, file_sha256 = ?, file_enc_sha256 = ?, file_length = ? WHERE id = ? AND chat_jid = ?",
-		url, mediaKey, fileSHA256, fileEncSHA256, fileLength, id, chatJID,
-	)
-	return err
+	return store.retrySQLiteBusy(func() error {
+		_, err := store.db.Exec(
+			"UPDATE messages SET url = ?, media_key = ?, file_sha256 = ?, file_enc_sha256 = ?, file_length = ? WHERE id = ? AND chat_jid = ?",
+			url, mediaKey, fileSHA256, fileEncSHA256, fileLength, id, chatJID,
+		)
+		return err
+	})
 }
 
 // Get media info from the database
@@ -1472,12 +1670,8 @@ func parseProbablySenderJID(raw, chatJID string) types.JID {
 	return types.EmptyJID
 }
 
-// newRESTMux builds the HTTP handler mux for the bridge REST API.
-func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.ServeMux {
-	mux := http.NewServeMux()
-
-	// Handler for sending messages
-	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
+func newSendHandler(sc sendClient, messageStore *MessageStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -1507,8 +1701,8 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.Serv
 
 		fmt.Printf("Send request to=%s text_len=%d media=%v\n", maskJID(req.Recipient), len(req.Message), req.MediaPath != "")
 
-		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		// Send the message and persist it to messages.db on success
+		success, message := sendWhatsAppMessageWithClient(sc, messageStore, req.Recipient, req.Message, req.MediaPath)
 		fmt.Printf("Send result to=%s success=%v\n", maskJID(req.Recipient), success)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -1523,7 +1717,15 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.Serv
 			Success: success,
 			Message: message,
 		})
-	})
+	}
+}
+
+// newRESTMux builds the HTTP handler mux for the bridge REST API.
+func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.ServeMux {
+	mux := http.NewServeMux()
+
+	// Handler for sending messages
+	mux.HandleFunc("/api/send", newSendHandler(whatsmeowSendClient{client: client}, messageStore))
 
 	// Handler for downloading media
 	mux.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
@@ -1779,6 +1981,32 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 var storeDir = "store"
 
+func whatsappSessionDBDSN(dir string) string {
+	dbPath := filepath.Join(dir, "whatsapp.db")
+	return fmt.Sprintf("file:%s?_journal_mode=WAL&_busy_timeout=%d&_foreign_keys=on", dbPath, sqliteBusyTimeoutMS)
+}
+
+func openWhatsAppSessionStoreWithDB(ctx context.Context, dir string, dbLog waLog.Logger) (*sqlstore.Container, *sql.DB, error) {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, nil, fmt.Errorf("failed to create store directory: %w", err)
+	}
+	db, err := sql.Open("sqlite3", whatsappSessionDBDSN(dir))
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to open whatsapp session database: %w", err)
+	}
+	container := sqlstore.NewWithDB(db, "sqlite3", dbLog)
+	if err := container.Upgrade(ctx); err != nil {
+		_ = container.Close()
+		return nil, nil, fmt.Errorf("failed to upgrade whatsapp session database: %w", err)
+	}
+	return container, db, nil
+}
+
+func openWhatsAppSessionStore(ctx context.Context, dir string, dbLog waLog.Logger) (*sqlstore.Container, error) {
+	container, _, err := openWhatsAppSessionStoreWithDB(ctx, dir, dbLog)
+	return container, err
+}
+
 func waitForShutdown(srv *http.Server) {
 	exitChan := make(chan os.Signal, 1)
 	signal.Notify(exitChan, syscall.SIGINT, syscall.SIGTERM)
@@ -1827,13 +2055,7 @@ func main() {
 	// Create database connection for storing session data
 	dbLog := waLog.Stdout("Database", "INFO", true)
 
-	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll(storeDir, 0755); err != nil {
-		logger.Errorf("Failed to create store directory: %v", err)
-		return
-	}
-
-	container, err := sqlstore.New(context.Background(), "sqlite3", fmt.Sprintf("file:%s/whatsapp.db?_foreign_keys=on", storeDir), dbLog)
+	container, err := openWhatsAppSessionStore(context.Background(), storeDir, dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
@@ -2048,10 +2270,13 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
-			if err == nil && groupInfo.Name != "" {
-				name = groupInfo.Name
-			} else {
+			if client != nil {
+				groupInfo, err := client.GetGroupInfo(context.Background(), jid)
+				if err == nil && groupInfo.Name != "" {
+					name = groupInfo.Name
+				}
+			}
+			if name == "" {
 				// Fallback name for groups
 				name = fmt.Sprintf("Group %s", jid.User)
 			}
@@ -2063,15 +2288,20 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
-		if err == nil && contact.FullName != "" {
-			name = contact.FullName
-		} else if sender != "" {
-			// Fallback to sender
-			name = sender
-		} else {
-			// Last fallback to JID
-			name = jid.User
+		if client != nil && client.Store != nil && client.Store.Contacts != nil {
+			contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
+			if err == nil && contact.FullName != "" {
+				name = contact.FullName
+			}
+		}
+		if name == "" {
+			if sender != "" {
+				// Fallback to sender
+				name = sender
+			} else {
+				// Last fallback to JID
+				name = jid.User
+			}
 		}
 
 		logger.Infof("Using contact name: %s", name)
@@ -2168,17 +2398,37 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			continue
 		}
 
+		rawJID := jid
+		var lookupLID func(types.JID) (types.JID, bool)
+		if client != nil && client.Store != nil && client.Store.LIDs != nil {
+			lookupLID = func(pn types.JID) (types.JID, bool) {
+				lid, err := client.Store.LIDs.GetLIDForPN(context.Background(), pn)
+				if err != nil || lid.IsEmpty() {
+					return types.JID{}, false
+				}
+				return lid, true
+			}
+		}
+
 		// Resolve @lid JID to @s.whatsapp.net JID
 		if jid.Server == "lid" {
+			if client == nil || client.Store == nil || client.Store.LIDs == nil {
+				logger.Warnf("Could not resolve @lid JID %s, skipping conversation", maskJID(chatJID))
+				continue
+			}
 			pn, err := client.Store.LIDs.GetPNForLID(context.Background(), jid)
 			if err == nil && !pn.IsEmpty() {
-				logger.Infof("Resolved @lid JID %s -> %s", chatJID, pn.String())
+				logger.Infof("Resolved @lid JID %s -> %s", maskJID(chatJID), maskJID(pn.String()))
 				chatJID = pn.String()
 				jid = pn
 			} else {
-				logger.Warnf("Could not resolve @lid JID %s, skipping conversation", chatJID)
+				logger.Warnf("Could not resolve @lid JID %s, skipping conversation", maskJID(chatJID))
 				continue
 			}
+		}
+
+		if err := reconcileLidAlias(messageStore, rawJID, jid, lookupLID, logger); err != nil {
+			continue
 		}
 
 		// Get appropriate chat name by passing the history sync conversation directly
@@ -2321,9 +2571,120 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 	fmt.Printf("History sync complete. Stored %d messages.\n", syncedCount)
 }
 
+// MigrateLidJID atomically merges a @lid chat and its messages into pnJID.
+// Any failure rolls back the transaction so original records stay intact.
+func (store *MessageStore) MigrateLidJID(lidJID, pnJID string) error {
+	if lidJID == "" || pnJID == "" || lidJID == pnJID {
+		return nil
+	}
+
+	return store.retrySQLiteBusy(func() error {
+		tx, err := store.db.Begin()
+		if err != nil {
+			return fmt.Errorf("begin lid migration tx: %w", err)
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+
+		// No-op if the @lid chat does not exist.
+		var exists int
+		if err := tx.QueryRow(`SELECT 1 FROM chats WHERE jid = ?`, lidJID).Scan(&exists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return fmt.Errorf("check lid chat %s: %w", maskJID(lidJID), err)
+		}
+
+		// Ensure the target chat exists
+		if _, err := tx.Exec(
+			`INSERT OR IGNORE INTO chats (jid, name, last_message_time, locked)
+			 SELECT ?, name, last_message_time, locked FROM chats WHERE jid = ?`,
+			pnJID, lidJID,
+		); err != nil {
+			return fmt.Errorf("ensure target chat %s: %w", maskJID(pnJID), err)
+		}
+
+		// If either side is locked, the merged phone chat stays locked
+		if _, err := tx.Exec(
+			`UPDATE chats SET locked = 1
+			 WHERE jid = ? AND EXISTS (
+				SELECT 1 FROM chats WHERE jid IN (?, ?) AND locked = 1
+			 )`,
+			pnJID, lidJID, pnJID,
+		); err != nil {
+			return fmt.Errorf("preserve lock state for %s: %w", maskJID(pnJID), err)
+		}
+
+		// Migrate messages that don't already exist under the target JID
+		if _, err := tx.Exec(
+			`INSERT OR IGNORE INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length)
+			 SELECT id, ?, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length
+			 FROM messages WHERE chat_jid = ?`,
+			pnJID, lidJID,
+		); err != nil {
+			return fmt.Errorf("copy messages %s -> %s: %w", maskJID(lidJID), maskJID(pnJID), err)
+		}
+
+		// If the phone-JID row already exists with blank content, copy caption text from the @lid row
+		if _, err := tx.Exec(
+			`UPDATE messages
+			 SET content = (
+				SELECT src.content FROM messages src
+				WHERE src.id = messages.id AND src.chat_jid = ?
+				  AND src.content IS NOT NULL AND src.content != ''
+			 )
+			 WHERE chat_jid = ?
+			   AND (content IS NULL OR content = '')
+			   AND EXISTS (
+				SELECT 1 FROM messages src
+				WHERE src.id = messages.id AND src.chat_jid = ?
+				  AND src.content IS NOT NULL AND src.content != ''
+			   )`,
+			lidJID, pnJID, lidJID,
+		); err != nil {
+			return fmt.Errorf("backfill blank content %s -> %s: %w", maskJID(lidJID), maskJID(pnJID), err)
+		}
+
+		// Update last_message_time on target chat if @lid had a newer timestamp
+		if _, err := tx.Exec(
+			`UPDATE chats SET last_message_time = (
+				SELECT last_message_time FROM chats
+				WHERE jid IN (?, ?) AND last_message_time IS NOT NULL AND last_message_time != ''
+				ORDER BY julianday(last_message_time) DESC, last_message_time DESC
+				LIMIT 1
+			 ) WHERE jid = ?`,
+			lidJID, pnJID, pnJID,
+		); err != nil {
+			return fmt.Errorf("update last_message_time for %s: %w", maskJID(pnJID), err)
+		}
+
+		// Delete old @lid data only after all copies and updates succeed
+		if _, err := tx.Exec(`DELETE FROM messages WHERE chat_jid = ?`, lidJID); err != nil {
+			return fmt.Errorf("delete old lid messages %s: %w", maskJID(lidJID), err)
+		}
+		if _, err := tx.Exec(`DELETE FROM chats WHERE jid = ?`, lidJID); err != nil {
+			return fmt.Errorf("delete old lid chat %s: %w", maskJID(lidJID), err)
+		}
+
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit lid migration %s -> %s: %w", maskJID(lidJID), maskJID(pnJID), err)
+		}
+		committed = true
+		return nil
+	})
+}
+
 // migrateLidJIDs resolves any existing @lid JIDs in the database to @s.whatsapp.net JIDs.
 // This is a one-time cleanup for data stored before @lid resolution was added to history sync.
 func migrateLidJIDs(client *whatsmeow.Client, messageStore *MessageStore, logger waLog.Logger) {
+	if client == nil || client.Store == nil || client.Store.LIDs == nil || messageStore == nil {
+		return
+	}
+
 	// Find all @lid chat JIDs
 	rows, err := messageStore.db.Query(`SELECT DISTINCT jid FROM chats WHERE jid LIKE '%@lid'`)
 	if err != nil {
@@ -2335,9 +2696,15 @@ func migrateLidJIDs(client *whatsmeow.Client, messageStore *MessageStore, logger
 	var lidJIDs []string
 	for rows.Next() {
 		var jid string
-		if err := rows.Scan(&jid); err == nil {
-			lidJIDs = append(lidJIDs, jid)
+		if err := rows.Scan(&jid); err != nil {
+			logger.Warnf("Failed to scan @lid chat JID: %v", err)
+			return
 		}
+		lidJIDs = append(lidJIDs, jid)
+	}
+	if err := rows.Err(); err != nil {
+		logger.Warnf("Failed iterating @lid chats for migration: %v", err)
+		return
 	}
 	rows.Close()
 
@@ -2351,6 +2718,7 @@ func migrateLidJIDs(client *whatsmeow.Client, messageStore *MessageStore, logger
 	for _, lidJID := range lidJIDs {
 		parsedJID, err := types.ParseJID(lidJID)
 		if err != nil {
+			logger.Warnf("Failed to parse @lid JID %s: %v", lidJID, err)
 			continue
 		}
 
@@ -2363,51 +2731,10 @@ func migrateLidJIDs(client *whatsmeow.Client, messageStore *MessageStore, logger
 		pnJID := pn.String()
 		logger.Infof("Migrating @lid JID %s -> %s", lidJID, pnJID)
 
-		// Ensure the target chat exists
-		messageStore.db.Exec(`INSERT OR IGNORE INTO chats (jid, name, last_message_time, locked) SELECT ?, name, last_message_time, locked FROM chats WHERE jid = ?`, pnJID, lidJID)
-
-		// If either side is locked, the merged phone chat stays locked
-		messageStore.db.Exec(`
-			UPDATE chats SET locked = 1
-			WHERE jid = ? AND EXISTS (
-				SELECT 1 FROM chats WHERE jid IN (?, ?) AND locked = 1
-			)
-		`, pnJID, lidJID, pnJID)
-
-		// Migrate messages that don't already exist under the target JID
-		messageStore.db.Exec(`
-			INSERT OR IGNORE INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length)
-			SELECT id, ?, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length
-			FROM messages WHERE chat_jid = ?
-		`, pnJID, lidJID)
-
-		// If the phone-JID row already exists with blank content, copy caption text from the @lid row
-		messageStore.db.Exec(`
-			UPDATE messages
-			SET content = (
-				SELECT src.content FROM messages src
-				WHERE src.id = messages.id AND src.chat_jid = ?
-				  AND src.content IS NOT NULL AND src.content != ''
-			)
-			WHERE chat_jid = ?
-			  AND (content IS NULL OR content = '')
-			  AND EXISTS (
-				SELECT 1 FROM messages src
-				WHERE src.id = messages.id AND src.chat_jid = ?
-				  AND src.content IS NOT NULL AND src.content != ''
-			  )
-		`, lidJID, pnJID, lidJID)
-
-		// Update last_message_time on target chat if @lid had a newer timestamp
-		messageStore.db.Exec(`
-			UPDATE chats SET last_message_time = (
-				SELECT MAX(last_message_time) FROM chats WHERE jid IN (?, ?)
-			) WHERE jid = ?
-		`, lidJID, pnJID, pnJID)
-
-		// Delete old @lid data
-		messageStore.db.Exec(`DELETE FROM messages WHERE chat_jid = ?`, lidJID)
-		messageStore.db.Exec(`DELETE FROM chats WHERE jid = ?`, lidJID)
+		if err := messageStore.MigrateLidJID(lidJID, pnJID); err != nil {
+			logger.Warnf("Failed to migrate @lid JID %s -> %s: %v", maskJID(lidJID), maskJID(pnJID), err)
+			continue
+		}
 
 		migrated++
 	}

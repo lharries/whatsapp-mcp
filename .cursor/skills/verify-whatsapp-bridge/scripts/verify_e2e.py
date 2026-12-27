@@ -10,7 +10,6 @@ xpass, or missing required test.
 
 from __future__ import annotations
 
-import collections
 import contextlib
 import datetime as dt
 import io
@@ -48,6 +47,14 @@ REQUIRED_GO_TESTS = frozenset({
     "TestBackfillVCardAuthAndValidation",
     "TestStartRESTServerEphemeralLoopback",
     "TestOfflineNilClientGuardsDoNotPanic",
+    "TestMigrateLidJIDAtomicAndLockPreserving",
+    "TestSendHandlerRecordsMessageAndDeduplicatesEcho",
+    "TestSQLiteBusyRetryOnRemainingWrites",
+    "TestSQLiteBusyRetryOnRemainingWrites/UpdateChatName",
+    "TestSQLiteBusyRetryOnRemainingWrites/SetChatLocked",
+    "TestSQLiteBusyRetryOnRemainingWrites/StoreMediaInfo",
+    "TestSQLiteBusyRetryOnRemainingWrites/MigrateLidJID",
+    "TestOpenWhatsAppSessionStoreEnablesWALAndBusyTimeout",
 })
 
 
@@ -304,6 +311,31 @@ class BridgeVerificationTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+        # Verify Python MCP reads open messages.db read-only with busy_timeout=15000.
+        ro_conn = self.wa._connect_readonly()
+        try:
+            self.assertEqual(ro_conn.execute("PRAGMA busy_timeout").fetchone()[0], 15000)
+            self.assertEqual(ro_conn.execute("PRAGMA query_only").fetchone()[0], 1)
+            with self.assertRaises(sqlite3.OperationalError):
+                ro_conn.execute("DELETE FROM chats WHERE 1=0")
+        finally:
+            ro_conn.close()
+        missing_db = os.path.join(self.env["scratch"], "must-not-be-created.db")
+        with self.assertRaises(sqlite3.OperationalError):
+            self.wa._connect_readonly(missing_db)
+        self.assertFalse(os.path.exists(missing_db), "read-only MCP connect must not create missing DB")
+
+        # Verify padel read-only tools succeed on a DB without a padel_config table.
+        import padel as padel_mod
+        padel_matches = padel_mod.find_padel_matches("2026-12-26", "2026-12-27")
+        self.assertIsInstance(padel_matches, list)
+        self.assertFalse(any(isinstance(m, dict) and "error" in m for m in padel_matches), padel_matches)
+        padel_groups = padel_mod.discover_padel_groups()
+        self.assertIsInstance(padel_groups, dict)
+        self.assertNotIn("error", padel_groups, padel_groups)
+        self.assertIn("known_groups", padel_groups)
+        self.assertIn("new_groups", padel_groups)
+
         # Deterministic WAL overlap: hold a real SQLite write transaction open while
         # Python MCP reads and bridge HTTP reads (/api/backfill-vcard, /api/download) complete.
         now_str = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(sep=" ")
@@ -409,25 +441,12 @@ class BridgeVerificationTests(unittest.TestCase):
         self.assertEqual(alice_ids, ["msg-vcard", "msg-media", "msg-a3"])
         self.assertEqual(len(alice_ids), len(set(alice_ids)))
 
-        # Known pre-existing main bug (tracked for Phase 3): tied last_message_time on group_jid
-        # joins twice, returning 6 duplicated rows from {msg-g2, msg-g-locksender} (counts 2 and 4)
-        # and dropping msg-g1. Pinned strictly so unrelated/uniform IDs cannot pass and Phase 3's fix
-        # triggers an update to the unique <=3 assertion.
+        # Tied last_message_time on group_jid must return unique <=3 messages including msg-g1.
         self.assertIn(self.seed["group_jid"], ctx_chats)
         group_ids = [m["id"] for m in ctx_chats[self.seed["group_jid"]]["messages"]]
-        self.assertEqual(len(group_ids), 6, "known main bug changed; update to strict unique <=3 check")
-        self.assertEqual(set(group_ids), {"msg-g2", "msg-g-locksender"}, f"unexpected group_ids: {group_ids}")
-        self.assertEqual(
-            sorted(collections.Counter(group_ids).values()),
-            [2, 4],
-            f"unexpected group_ids duplicate counts: {group_ids}",
-        )
-        self.assertNotIn("msg-g1", group_ids, "known main bug changed: msg-g1 no longer dropped")
-        type(self).known_defects.append(
-            f"KNOWN_DEFECT (pre-existing main, Phase 3): get_chats_with_context on tied "
-            f"last_message_time ({self.seed['group_jid']}) returned {group_ids} "
-            f"(6 duplicated rows, msg-g1 dropped); pinned until Phase 3 fixes the SQL join."
-        )
+        self.assertLessEqual(len(group_ids), 3, f"expected <=3 messages, got {group_ids}")
+        self.assertEqual(len(group_ids), len(set(group_ids)), f"duplicate message IDs: {group_ids}")
+        self.assertEqual(group_ids, ["msg-g1", "msg-g-locksender", "msg-g2"])
 
     def test_05_locked_chat_exclusion(self) -> None:
         locked_jid = self.seed["locked_jid"]

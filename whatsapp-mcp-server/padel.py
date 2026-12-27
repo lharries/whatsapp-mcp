@@ -2,9 +2,24 @@ import re
 import json
 import sqlite3
 import os
+import pathlib
 from datetime import datetime, timedelta
 
-MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
+SQLITE_BUSY_TIMEOUT_MS = 15000
+
+MESSAGES_DB_PATH = os.environ.get(
+    "WHATSAPP_MESSAGES_DB_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db'),
+)
+
+
+def _connect_readonly(db_path=None) -> sqlite3.Connection:
+    path = db_path if db_path is not None else MESSAGES_DB_PATH
+    uri = f"{pathlib.Path(path).resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+    conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+    conn.execute("PRAGMA query_only = ON")
+    return conn
 
 DEFAULT_PADEL_MATCH_GROUPS = [
     # Tier 1: High-volume match posting groups
@@ -47,12 +62,12 @@ WEEKDAYS = {
 }
 
 
-def _ensure_padel_config_table(cursor):
-    cursor.execute("CREATE TABLE IF NOT EXISTS padel_config (key TEXT PRIMARY KEY, value TEXT)")
-
-
 def _get_padel_match_groups(cursor):
-    _ensure_padel_config_table(cursor)
+    cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'padel_config'"
+    )
+    if not cursor.fetchone():
+        return DEFAULT_PADEL_MATCH_GROUPS
     cursor.execute("SELECT value FROM padel_config WHERE key = 'padel_match_groups'")
     row = cursor.fetchone()
     if row:
@@ -390,7 +405,7 @@ def find_padel_matches(date_from, date_to, time_from="00:00", time_to="23:59",
                        level_min=0.0, level_max=10.0, only_available=True):
     """Find available padel matches across WhatsApp groups within a date/time window."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_readonly()
         cursor = conn.cursor()
 
         group_jids = _get_padel_match_groups(cursor)
@@ -481,7 +496,7 @@ def find_padel_matches(date_from, date_to, time_from="00:00", time_to="23:59",
 def discover_padel_groups(lookback_days=30):
     """Discover new padel groups by scanning all WhatsApp groups for match postings."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_readonly()
         cursor = conn.cursor()
 
         known_jids = set(_get_padel_match_groups(cursor))

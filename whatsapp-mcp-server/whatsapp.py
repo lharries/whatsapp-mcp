@@ -3,9 +3,12 @@ from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
 import os.path
+import pathlib
 import requests
 import json
 import audio
+
+SQLITE_BUSY_TIMEOUT_MS = 15000
 
 MESSAGES_DB_PATH = os.environ.get(
     "WHATSAPP_MESSAGES_DB_PATH",
@@ -19,6 +22,17 @@ BRIDGE_ENV_PATH = os.environ.get(
     "WHATSAPP_BRIDGE_ENV",
     os.path.join(os.path.expanduser("~"), ".config", "whatsapp-bridge", "bridge.env"),
 )
+
+
+def _connect_readonly(db_path: Optional[str] = None) -> sqlite3.Connection:
+    """Open messages.db read-only with a busy timeout so concurrent bridge
+    writes do not fail reads and MCP reads can never create or mutate the DB."""
+    path = db_path if db_path is not None else MESSAGES_DB_PATH
+    uri = f"{pathlib.Path(path).resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+    conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+    conn.execute("PRAGMA query_only = ON")
+    return conn
 
 
 def _bridge_headers() -> dict:
@@ -76,7 +90,7 @@ class MessageContext:
 
 def get_sender_name(sender_jid: str) -> str:
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_readonly()
         cursor = conn.cursor()
         
         # First try matching by exact JID
@@ -162,7 +176,7 @@ def list_messages(
 ) -> List[Message]:
     """Get messages matching the specified criteria with optional context."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_readonly()
         cursor = conn.cursor()
         
         # Build base query
@@ -258,7 +272,7 @@ def get_message_context(
 ) -> MessageContext:
     """Get context around a specific message."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_readonly()
         cursor = conn.cursor()
         
         # Get the target message first
@@ -353,7 +367,7 @@ def list_chats(
 ) -> List[Chat]:
     """Get chats matching the specified criteria."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_readonly()
         cursor = conn.cursor()
         
         # Build base query
@@ -420,7 +434,7 @@ def list_chats(
 def search_contacts(query: str) -> List[Contact]:
     """Search contacts by name or phone number."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_readonly()
         cursor = conn.cursor()
         
         # Split query into characters to support partial matching
@@ -469,7 +483,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
         page: Page number for pagination (default 0)
     """
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_readonly()
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -514,7 +528,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
 def get_last_interaction(jid: str) -> str:
     """Get most recent message involving the contact."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_readonly()
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -563,7 +577,7 @@ def get_last_interaction(jid: str) -> str:
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]:
     """Get chat metadata by JID."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_readonly()
         cursor = conn.cursor()
         
         query = """
@@ -611,7 +625,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
 def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
     """Get chat metadata by sender phone number."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_readonly()
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -671,7 +685,7 @@ def get_chats_with_context(
         group_activity_days: Lookback window in days for group activity check (default 7)
     """
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_readonly()
         cursor = conn.cursor()
 
         # Build WHERE conditions for filtered_chats CTE
@@ -707,7 +721,21 @@ def get_chats_with_context(
             """
 
         query = f"""
-            WITH filtered_chats AS (
+            WITH last_msg AS (
+                SELECT
+                    m.chat_jid,
+                    m.content,
+                    m.sender,
+                    m.is_from_me,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY m.chat_jid
+                        ORDER BY m.timestamp DESC, m.id DESC
+                    ) AS rn
+                FROM messages m
+                INNER JOIN chats c ON c.jid = m.chat_jid
+                    AND c.last_message_time = m.timestamp
+            ),
+            filtered_chats AS (
                 SELECT
                     c.jid,
                     c.name,
@@ -716,8 +744,7 @@ def get_chats_with_context(
                     last_msg.sender AS last_sender,
                     last_msg.is_from_me AS last_is_from_me
                 FROM chats c
-                LEFT JOIN messages last_msg ON c.jid = last_msg.chat_jid
-                    AND c.last_message_time = last_msg.timestamp
+                LEFT JOIN last_msg ON c.jid = last_msg.chat_jid AND last_msg.rn = 1
                 {group_activity_join}
                 WHERE {chat_where}
                 {group_activity_condition}
@@ -733,7 +760,10 @@ def get_chats_with_context(
                     m.is_from_me,
                     m.id,
                     m.media_type,
-                    ROW_NUMBER() OVER (PARTITION BY m.chat_jid ORDER BY m.timestamp DESC) AS rn
+                    ROW_NUMBER() OVER (
+                        PARTITION BY m.chat_jid
+                        ORDER BY m.timestamp DESC, m.id DESC
+                    ) AS rn
                 FROM messages m
                 INNER JOIN filtered_chats fc ON m.chat_jid = fc.jid
             )
@@ -752,7 +782,7 @@ def get_chats_with_context(
                 rm.media_type AS msg_media_type
             FROM filtered_chats fc
             LEFT JOIN ranked_messages rm ON fc.jid = rm.chat_jid AND rm.rn <= ?
-            ORDER BY fc.last_message_time DESC, fc.jid, rm.timestamp ASC
+            ORDER BY fc.last_message_time DESC, fc.jid, rm.timestamp ASC, rm.id ASC
         """
         params.extend([limit, context_messages])
 

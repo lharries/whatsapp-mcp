@@ -4,9 +4,9 @@ The bridge initializes `messages.db` in WAL mode with a 15 s busy timeout and fo
 
 ## Sub-features
 
-- `wal-pragmas`: Empty `WHATSAPP_STORE_DIR` initializes `messages.db` in `wal` mode with `chats` (including `locked`) and `messages`, without creating `whatsapp.db`.
-- `wal-concurrent-rw`: Real `whatsapp.py` reads and bridge HTTP reads (`/api/backfill-vcard`, `/api/download`) succeed while a SQLite write transaction is deterministically held open.
-- `busy-retry`: `StoreMessage` retries real `SQLITE_BUSY` write-lock contention and commits once released.
+- `wal-pragmas`: Empty `WHATSAPP_STORE_DIR` initializes `messages.db` in `wal` mode with `chats` (including `locked`) and `messages`, without creating `whatsapp.db`; Go tests verify `openWhatsAppSessionStore` configures `whatsapp.db` with `wal`, `busy_timeout=15000`, and `foreign_keys=on`.
+- `wal-concurrent-rw`: Python MCP reads open `messages.db` read-only (`mode=ro`, `query_only=ON`, `busy_timeout=15000`) and succeed alongside bridge HTTP reads (`/api/backfill-vcard`, `/api/download`) while a SQLite write transaction is deterministically held open.
+- `busy-retry`: `StoreMessage`, `UpdateChatName`, `SetChatLocked`, `StoreMediaInfo`, and `MigrateLidJID` retry real `SQLITE_BUSY` write-lock contention and commit once released.
 
 ## How to get to it (user POV)
 

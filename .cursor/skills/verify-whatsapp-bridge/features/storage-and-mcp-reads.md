@@ -17,9 +17,9 @@ Synthetic chats, messages, contacts, cached media, and vCard contact cards in `m
 
 Preconditions: Isolated offline bridge with seeded synthetic direct/group chats, messages, a `vcard` message, and a cached media file in `$WHATSAPP_STORE_DIR`.
 
-- **Chats, messages, contacts**: Call `whatsapp.list_chats()`, `get_chat()`, `list_messages(query=...)`, `get_message_context()`, `get_last_interaction()`, `search_contacts()`, `get_direct_chat_by_contact()`, `get_contact_chats()`, and `get_chats_with_context(only_incoming=True, context_messages=3)` -> exact message IDs, uniqueness, and limit (`<=3`) are asserted for unique `last_message_time` (`alice_jid`).
-- **Known defect (pinned, Phase 3)**: On `group_jid`, two messages share `last_message_time`, exposing a pre-existing `main` join bug in `whatsapp.py` `get_chats_with_context` (returns 6 duplicated rows and drops `msg-g1`). The harness pins this buggy output explicitly so it cannot pass silently and fails when Phase 3 fixes the query.
-- **vCard & cached media**: Assert `POST /api/backfill-vcard`, `POST /api/download`, `whatsapp.download_media()`, and Go tests `TestHandleMessageAndHistorySyncStoreContacts` and `TestStoreMessageVCardUpgradeAndProtection`.
+- **Chats, messages, contacts**: Call `whatsapp.list_chats()`, `get_chat()`, `list_messages(query=...)`, `get_message_context()`, `get_last_interaction()`, `search_contacts()`, `get_direct_chat_by_contact()`, `get_contact_chats()`, and `get_chats_with_context(only_incoming=True, context_messages=3)` -> exact message IDs, uniqueness, and limit (`<=3`) are asserted for both unique `last_message_time` (`alice_jid`) and tied `last_message_time` (`group_jid`).
+- **Tied `last_message_time` join (proven)**: On `group_jid`, two messages share `last_message_time`; `get_chats_with_context` returns `["msg-g1", "msg-g-locksender", "msg-g2"]` with unique message IDs, `<=3` rows, and `msg-g1` preserved.
+- **vCard, cached media, `/api/send` recording, and `@lid` migration**: Assert `POST /api/backfill-vcard`, `POST /api/download`, `whatsapp.download_media()`, and Go tests `TestHandleMessageAndHistorySyncStoreContacts`, `TestStoreMessageVCardUpgradeAndProtection`, `TestSendHandlerRecordsMessageAndDeduplicatesEcho`, and `TestMigrateLidJIDAtomicAndLockPreserving`.
 
 ## Gotchas
 
