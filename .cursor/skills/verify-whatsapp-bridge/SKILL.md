@@ -21,13 +21,13 @@ It builds `whatsapp-bridge` with `-ldflags "-X main.buildCommit=<short-sha>"` in
 
 Ready means both:
 1. `$SCRATCH/bridge.log` emits `REST API server listening on http://127.0.0.1:<port>` (ephemeral loopback port, never fixed sleep).
-2. `GET /api/status` returns HTTP `200` JSON with `"commit"` matching the built revision, `"ok": false`, `"connected": false`, `"logged_in": false`, and `"jid": ""`.
+2. `GET /api/status` returns HTTP `200` JSON with `"commit"` matching the built revision, `"ok": false`, `"connected": false`, `"logged_in": false`, `"identity_configured": true`, `"identity_status": "unlinked"`, `"identity_match": null`, `"account": "verify-synth"`, and no `"jid"` or phone digits.
 
 ## Doctor
 
 Before seeding or any POST, `verify_e2e.py` aborts the whole suite unless:
 1. Bound URL is loopback (`127.0.0.1:<ephemeral-port>`, never `:8080` or `:8081`) and `GET /api/status` matches the expected offline identity above.
-2. `HOME`, `WHATSAPP_STORE_DIR`, `WHATSAPP_MESSAGES_DB_PATH`, and `WHATSAPP_BRIDGE_ENV` all resolve inside `$SCRATCH` and never reference `binny-whatsapp`.
+2. `HOME`, `WHATSAPP_STORE_DIR`, `WHATSAPP_MESSAGES_DB_PATH`, `WHATSAPP_SESSION_DB_PATH`, `WHATSAPP_BRIDGE_ENV`, and `WHATSAPP_MEDIA_STAGING_DIR` all resolve inside `$SCRATCH` and never reference `binny-whatsapp`.
 
 Then `test_03_sqlite_wal_pragmas_and_concurrency` additionally verifies `$WHATSAPP_STORE_DIR/messages.db` is in `wal` mode and `$WHATSAPP_STORE_DIR/whatsapp.db` does **not** exist.
 

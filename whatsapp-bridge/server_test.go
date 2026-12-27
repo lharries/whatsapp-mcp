@@ -33,16 +33,11 @@ func TestStartRESTServerEphemeralLoopback(t *testing.T) {
 
 func TestOfflineNilClientGuardsDoNotPanic(t *testing.T) {
 	origStoreDir := storeDir
-	origToken := bridgeToken
-	origWarn := bridgeTokenWarnOnly
 	storeDir = t.TempDir()
-	bridgeToken = ""
-	bridgeTokenWarnOnly = false
 	t.Cleanup(func() {
 		storeDir = origStoreDir
-		bridgeToken = origToken
-		bridgeTokenWarnOnly = origWarn
 	})
+	allowUnauthenticatedForTest(t)
 
 	store, err := NewMessageStore()
 	if err != nil {

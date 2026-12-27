@@ -42,26 +42,61 @@ import (
 // buildCommit is injected at build time via -ldflags "-X main.buildCommit=...".
 var buildCommit = "dev"
 
+type statusSource interface {
+	IsConnected() bool
+	IsLoggedIn() bool
+	LinkedJID() string
+}
+
+type whatsmeowStatusSource struct {
+	client *whatsmeow.Client
+}
+
+func (s whatsmeowStatusSource) IsConnected() bool {
+	return s.client != nil && s.client.IsConnected()
+}
+
+func (s whatsmeowStatusSource) IsLoggedIn() bool {
+	return s.client != nil && s.client.IsLoggedIn()
+}
+
+func (s whatsmeowStatusSource) LinkedJID() string {
+	if s.client != nil && s.client.Store != nil && s.client.Store.ID != nil {
+		return s.client.Store.ID.String()
+	}
+	return ""
+}
+
 func newStatusHandler(client *whatsmeow.Client) http.HandlerFunc {
+	return newStatusHandlerWithSource(whatsmeowStatusSource{client: client})
+}
+
+func newStatusHandlerWithSource(src statusSource) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		connected := false
 		loggedIn := false
-		jid := ""
-		if client != nil {
-			connected = client.IsConnected()
-			loggedIn = client.IsLoggedIn()
-			if client.Store != nil && client.Store.ID != nil {
-				jid = client.Store.ID.String()
-			}
+		linkedJID := ""
+		if src != nil {
+			connected = src.IsConnected()
+			loggedIn = src.IsLoggedIn()
+			linkedJID = src.LinkedJID()
 		}
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"ok":        connected && loggedIn,
-			"connected": connected,
-			"logged_in": loggedIn,
-			"jid":       jid,
-			"commit":    buildCommit,
-		})
+		configured, identityStatus, identityMatch := evaluateIdentityMatch(expectedIdentity, linkedJID)
+		ok := connected && loggedIn && (identityMatch == nil || *identityMatch)
+		resp := map[string]interface{}{
+			"ok":                  ok,
+			"connected":           connected,
+			"logged_in":           loggedIn,
+			"commit":              buildCommit,
+			"identity_configured": configured,
+			"identity_status":     identityStatus,
+			"identity_match":      identityMatch,
+		}
+		if accountName != "" {
+			resp["account"] = accountName
+		}
+		json.NewEncoder(w).Encode(resp)
 	}
 }
 
@@ -673,14 +708,17 @@ func sendWhatsAppMessageWithClient(sc sendClient, messageStore *MessageStore, re
 
 	// Check if we have media to send
 	if mediaPath != "" {
-		// Read media file
-		mediaData, err := os.ReadFile(mediaPath)
+		// Validate and read media file strictly inside the allowed staging dir
+		mediaData, safeName, err := readStagedMediaFile(mediaPath)
 		if err != nil {
+			if errors.Is(err, errMediaPathNotAllowed) {
+				return false, err.Error()
+			}
 			return false, fmt.Sprintf("Error reading media file: %v", err)
 		}
 
 		// Determine media type and mime type based on file extension
-		fileExt := strings.ToLower(mediaPath[strings.LastIndex(mediaPath, ".")+1:])
+		fileExt := strings.TrimPrefix(strings.ToLower(filepath.Ext(safeName)), ".")
 		var mediaType whatsmeow.MediaType
 		var mimeType string
 
@@ -810,8 +848,8 @@ func sendWhatsAppMessageWithClient(sc sendClient, messageStore *MessageStore, re
 			}
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
-				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
-				FileName:      proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				Title:         proto.String(safeName),
+				FileName:      proto.String(safeName),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -1344,7 +1382,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 	// Extract text content
 	content := extractTextContent(msg.Message)
-	notifyLiveCaption(msg.Info.ID, content)
+	notifyLiveCaption(chatJID, msg.Info.ID, content)
 
 	// Extract media info
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
@@ -1485,13 +1523,48 @@ func (d *MediaDownloader) GetMediaType() whatsmeow.MediaType {
 	return d.MediaType
 }
 
+type downloadClient interface {
+	lidResolver
+	Download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
+}
+
+type whatsmeowDownloadClient struct {
+	client *whatsmeow.Client
+}
+
+func (c whatsmeowDownloadClient) ResolvePNForLID(lid types.JID) (types.JID, bool, error) {
+	return whatsmeowLIDResolver{client: c.client}.ResolvePNForLID(lid)
+}
+
+func (c whatsmeowDownloadClient) LookupLIDForPN(pn types.JID) (types.JID, bool, error) {
+	return whatsmeowLIDResolver{client: c.client}.LookupLIDForPN(pn)
+}
+
+func (c whatsmeowDownloadClient) Download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error) {
+	if c.client == nil {
+		return nil, errors.New("not connected to WhatsApp")
+	}
+	return c.client.Download(ctx, msg)
+}
+
 // Function to download media from a message
 func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
+	return downloadMediaWithClient(whatsmeowDownloadClient{client: client}, messageStore, messageID, chatJID)
+}
+
+func downloadMediaWithClient(client downloadClient, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
+	locked, err := isChatLocked(client, messageStore, chatJID)
+	if err != nil {
+		return false, "", "", "", fmt.Errorf("failed to check chat lock status: %w", err)
+	}
+	if locked {
+		return false, "", "", "", errChatLocked
+	}
+
 	// Query the database for the message
 	var mediaType, filename, url string
 	var mediaKey, fileSHA256, fileEncSHA256 []byte
 	var fileLength uint64
-	var err error
 
 	// First, check if we already have this file
 	chatDir := fmt.Sprintf("%s/%s", storeDir, strings.ReplaceAll(chatJID, ":", "_"))
@@ -1547,7 +1620,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("incomplete media information for download")
 	}
 
-	fmt.Printf("Attempting to download media for message %s in chat %s...\n", messageID, chatJID)
+	fmt.Printf("Attempting to download media for message %s in chat %s...\n", messageID, maskJID(chatJID))
 
 	// Extract direct path from URL
 	directPath := extractDirectPathFromURL(url)
@@ -1627,15 +1700,43 @@ func extractDirectPathFromURL(rawURL string) string {
 	return pathPart
 }
 
+type liveCaptionWaitKey struct {
+	chatJID   string
+	messageID string
+}
+
 // liveCaptionWaits lets /api/refetch-caption observe captions from a live proto
 // (placeholder resend or on-demand history), not from a store recopy.
-var liveCaptionWaits sync.Map // map[string]chan string
+var liveCaptionWaits sync.Map // map[liveCaptionWaitKey]chan string
 
-func notifyLiveCaption(id, caption string) {
-	if id == "" {
+func normalizeCaptionChatJID(rawChatJID string) string {
+	trimmed := strings.TrimSpace(rawChatJID)
+	if trimmed == "" {
+		return ""
+	}
+	if parsed, err := types.ParseJID(trimmed); err == nil && parsed.User != "" && parsed.Server != "" {
+		return parsed.ToNonAD().String()
+	}
+	return trimmed
+}
+
+func canonicalCaptionChatJID(resolver lidResolver, chatJID types.JID) string {
+	nonAD := chatJID.ToNonAD()
+	if resolver != nil && nonAD.Server == types.HiddenUserServer {
+		if pn, ok, err := resolver.ResolvePNForLID(nonAD); err == nil && ok && !pn.IsEmpty() {
+			return pn.ToNonAD().String()
+		}
+	}
+	return nonAD.String()
+}
+
+func notifyLiveCaption(chatJID, id, caption string) {
+	chatKey := normalizeCaptionChatJID(chatJID)
+	id = strings.TrimSpace(id)
+	if chatKey == "" || id == "" {
 		return
 	}
-	if ch, ok := liveCaptionWaits.Load(id); ok {
+	if ch, ok := liveCaptionWaits.Load(liveCaptionWaitKey{chatJID: chatKey, messageID: id}); ok {
 		select {
 		case ch.(chan string) <- caption:
 		default:
@@ -1699,6 +1800,26 @@ func newSendHandler(sc sendClient, messageStore *MessageStore) http.HandlerFunc 
 			return
 		}
 
+		if req.MediaPath != "" {
+			if _, _, err := validateStagedMediaPath(req.MediaPath); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				if errors.Is(err, errMediaPathNotAllowed) {
+					w.WriteHeader(http.StatusForbidden)
+					json.NewEncoder(w).Encode(SendMessageResponse{
+						Success: false,
+						Message: err.Error(),
+					})
+					return
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(SendMessageResponse{
+					Success: false,
+					Message: fmt.Sprintf("Error reading media file: %v", err),
+				})
+				return
+			}
+		}
+
 		fmt.Printf("Send request to=%s text_len=%d media=%v\n", maskJID(req.Recipient), len(req.Message), req.MediaPath != "")
 
 		// Send the message and persist it to messages.db on success
@@ -1720,16 +1841,8 @@ func newSendHandler(sc sendClient, messageStore *MessageStore) http.HandlerFunc 
 	}
 }
 
-// newRESTMux builds the HTTP handler mux for the bridge REST API.
-func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.ServeMux {
-	mux := http.NewServeMux()
-
-	// Handler for sending messages
-	mux.HandleFunc("/api/send", newSendHandler(whatsmeowSendClient{client: client}, messageStore))
-
-	// Handler for downloading media
-	mux.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
-		// Only allow POST requests
+func newDownloadHandler(client downloadClient, messageStore *MessageStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -1738,32 +1851,36 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.Serv
 			return
 		}
 
-		// Parse the request body
 		var req DownloadMediaRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Invalid request format", http.StatusBadRequest)
 			return
 		}
 
-		// Validate request
+		req.MessageID = strings.TrimSpace(req.MessageID)
+		req.ChatJID = strings.TrimSpace(req.ChatJID)
 		if req.MessageID == "" || req.ChatJID == "" {
 			http.Error(w, "Message ID and Chat JID are required", http.StatusBadRequest)
 			return
 		}
 
-		// Download the media
-		success, mediaType, filename, path, err := downloadMedia(client, messageStore, req.MessageID, req.ChatJID)
-
-		// Set response headers
+		success, mediaType, filename, path, err := downloadMediaWithClient(client, messageStore, req.MessageID, req.ChatJID)
 		w.Header().Set("Content-Type", "application/json")
 
-		// Handle download result
+		if errors.Is(err, errChatLocked) {
+			w.WriteHeader(http.StatusForbidden)
+			json.NewEncoder(w).Encode(DownloadMediaResponse{
+				Success: false,
+				Message: "chat is locked",
+			})
+			return
+		}
+
 		if !success || err != nil {
 			errMsg := "Unknown error"
 			if err != nil {
 				errMsg = err.Error()
 			}
-
 			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(DownloadMediaResponse{
 				Success: false,
@@ -1772,23 +1889,28 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.Serv
 			return
 		}
 
-		// Send successful response
 		json.NewEncoder(w).Encode(DownloadMediaResponse{
 			Success:  true,
 			Message:  fmt.Sprintf("Successfully downloaded %s media", mediaType),
 			Filename: filename,
 			Path:     path,
 		})
-	})
+	}
+}
 
-	// Handler for lightweight liveness/session status — used by CoS watchdog
-	mux.HandleFunc("/api/status", newStatusHandler(client))
+type refetchCaptionClient interface {
+	IsConnected() bool
+	IsLoggedIn() bool
+	ResolvePNForLID(lid types.JID) (types.JID, bool, error)
+	LookupLIDForPN(pn types.JID) (types.JID, bool, error)
+	GenerateMessageID() types.MessageID
+	BuildUnavailableMessageRequest(chat, sender types.JID, id string) *waProto.Message
+	BuildHistorySyncRequest(lastKnownMessageInfo *types.MessageInfo, count int) *waProto.Message
+	SendPeerMessage(ctx context.Context, msg *waProto.Message) (whatsmeow.SendResponse, error)
+}
 
-	// Ask the linked primary phone for the original message proto (caption),
-	// then return ImageMessage/VideoMessage/DocumentMessage.GetCaption().
-	// This sends a peer-data request to Binny's own device only — it does not
-	// send a chat message to the contact.
-	mux.HandleFunc("/api/refetch-caption", func(w http.ResponseWriter, r *http.Request) {
+func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *MessageStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -1816,41 +1938,60 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.Serv
 		}
 		results := make([]itemResult, len(req.Messages))
 		waiters := make([]chan string, len(req.Messages))
+		waitKeys := make([]liveCaptionWaitKey, len(req.Messages))
 		chatsToFallback := map[string]types.JID{}
 
 		for i, item := range req.Messages {
-			results[i] = itemResult{ChatJID: item.ChatJID, MessageID: item.MessageID, Source: "not_fetched"}
-			if item.ChatJID == "" || item.MessageID == "" {
+			chatStr := strings.TrimSpace(item.ChatJID)
+			msgID := strings.TrimSpace(item.MessageID)
+			results[i] = itemResult{ChatJID: chatStr, MessageID: msgID, Source: "not_fetched"}
+			if chatStr == "" || msgID == "" {
 				results[i].Error = "chat_jid and message_id are required"
+				continue
+			}
+			chatJID, err := types.ParseJID(chatStr)
+			if err != nil || chatJID.User == "" || chatJID.Server == "" {
+				results[i].Error = "invalid chat_jid"
+				continue
+			}
+			locked, err := isChatLocked(client, messageStore, chatStr)
+			if err != nil {
+				results[i].Error = fmt.Sprintf("failed to check chat lock status: %v", err)
+				continue
+			}
+			if locked {
+				results[i].Source = "refused_locked"
+				results[i].Error = "chat is locked"
 				continue
 			}
 			if client == nil || !client.IsConnected() || !client.IsLoggedIn() {
 				results[i].Error = "client not connected"
 				continue
 			}
-			chatJID, err := types.ParseJID(item.ChatJID)
-			if err != nil {
-				results[i].Error = "invalid chat_jid"
-				continue
-			}
-			senderJID := parseProbablySenderJID(item.Sender, item.ChatJID)
+			senderJID := parseProbablySenderJID(item.Sender, chatStr)
 			ch := make(chan string, 1)
+			waitKey := liveCaptionWaitKey{
+				chatJID:   canonicalCaptionChatJID(client, chatJID),
+				messageID: msgID,
+			}
 			waiters[i] = ch
-			liveCaptionWaits.Store(item.MessageID, ch)
-			peerMsg := client.BuildUnavailableMessageRequest(chatJID, senderJID, item.MessageID)
+			waitKeys[i] = waitKey
+			liveCaptionWaits.Store(waitKey, ch)
+			peerMsg := client.BuildUnavailableMessageRequest(chatJID, senderJID, msgID)
 			if _, err := client.SendPeerMessage(context.Background(), peerMsg); err != nil {
 				results[i].Error = fmt.Sprintf("placeholder resend request failed: %v", err)
-				liveCaptionWaits.Delete(item.MessageID)
+				liveCaptionWaits.Delete(waitKey)
 				waiters[i] = nil
 				continue
 			}
-			chatsToFallback[item.ChatJID] = chatJID
-			fmt.Printf("Requested live proto resend for %s in %s\n", item.MessageID, item.ChatJID)
+			chatsToFallback[chatStr] = chatJID
+			fmt.Printf("Requested live proto resend for %s in %s\n", msgID, maskJID(chatStr))
 		}
 
 		deadline := time.Now().Add(18 * time.Second)
 		for i, ch := range waiters {
-			if ch == nil || req.Messages[i].MessageID == "" {
+			msgID := results[i].MessageID
+			if ch == nil || msgID == "" {
 				continue
 			}
 			wait := time.Until(deadline)
@@ -1862,7 +2003,7 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.Serv
 				results[i].Caption = cap
 				results[i].Source = "live_proto"
 				results[i].Error = ""
-				liveCaptionWaits.Delete(req.Messages[i].MessageID)
+				liveCaptionWaits.Delete(waitKeys[i])
 				waiters[i] = nil
 			case <-time.After(wait):
 			}
@@ -1881,8 +2022,8 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.Serv
 		if needFallback && client != nil && client.IsConnected() && client.IsLoggedIn() {
 			for chatStr, chatJID := range chatsToFallback {
 				stillNeed := false
-				for i, item := range req.Messages {
-					if item.ChatJID == chatStr && waiters[i] != nil {
+				for i := range req.Messages {
+					if results[i].ChatJID == chatStr && waiters[i] != nil {
 						stillNeed = true
 						break
 					}
@@ -1897,15 +2038,16 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.Serv
 				}
 				histMsg := client.BuildHistorySyncRequest(msgInfo, 50)
 				if _, err := client.SendPeerMessage(context.Background(), histMsg); err != nil {
-					fmt.Printf("Fallback history request failed for %s: %v\n", chatStr, err)
+					fmt.Printf("Fallback history request failed for %s: %v\n", maskJID(chatStr), err)
 				} else {
-					fmt.Printf("Requested on-demand history for %s to recover captions\n", chatStr)
+					fmt.Printf("Requested on-demand history for %s to recover captions\n", maskJID(chatStr))
 				}
 				time.Sleep(300 * time.Millisecond)
 			}
 			deadline = time.Now().Add(20 * time.Second)
 			for i, ch := range waiters {
-				if ch == nil || req.Messages[i].MessageID == "" {
+				msgID := results[i].MessageID
+				if ch == nil || msgID == "" {
 					continue
 				}
 				wait := time.Until(deadline)
@@ -1923,7 +2065,7 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.Serv
 					}
 					results[i].Source = "not_fetched"
 				}
-				liveCaptionWaits.Delete(req.Messages[i].MessageID)
+				liveCaptionWaits.Delete(waitKeys[i])
 			}
 		} else {
 			for i, ch := range waiters {
@@ -1936,7 +2078,7 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.Serv
 						results[i].Error = "could not read the live proto"
 					}
 				}
-				liveCaptionWaits.Delete(req.Messages[i].MessageID)
+				liveCaptionWaits.Delete(waitKeys[i])
 			}
 		}
 
@@ -1945,7 +2087,27 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.Serv
 			"ok":      true,
 			"results": results,
 		})
-	})
+	}
+}
+
+// newRESTMux builds the HTTP handler mux for the bridge REST API.
+func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.ServeMux {
+	mux := http.NewServeMux()
+
+	// Handler for sending messages
+	mux.HandleFunc("/api/send", newSendHandler(whatsmeowSendClient{client: client}, messageStore))
+
+	// Handler for downloading media
+	mux.HandleFunc("/api/download", newDownloadHandler(whatsmeowDownloadClient{client: client}, messageStore))
+
+	// Handler for lightweight liveness/session status — used by CoS watchdog
+	mux.HandleFunc("/api/status", newStatusHandler(client))
+
+	// Ask the linked primary phone for the original message proto (caption),
+	// then return ImageMessage/VideoMessage/DocumentMessage.GetCaption().
+	// This sends a peer-data request to Binny's own device only — it does not
+	// send a chat message to the contact.
+	mux.HandleFunc("/api/refetch-caption", newRefetchCaptionHandler(whatsmeowBackfillClient{client: client}, messageStore))
 
 	// Backfill previously dropped or name-only WhatsApp contact cards.
 	mux.HandleFunc("/api/backfill-vcard", newBackfillVCardHandler(
@@ -1960,6 +2122,13 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.Serv
 // Start a REST API server to expose the WhatsApp client functionality.
 // Port 0 binds an OS-assigned ephemeral loopback port (127.0.0.1:0).
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) (*http.Server, net.Listener, error) {
+	if bridgeToken == "" {
+		if bridgeAllowUnauthenticated {
+			fmt.Println("auth: BRIDGE_TOKEN is empty; BRIDGE_ALLOW_UNAUTHENTICATED enabled (local dev/test only)")
+		} else {
+			fmt.Println("auth: BRIDGE_TOKEN is empty; protected endpoints will fail closed with 401")
+		}
+	}
 	mux := newRESTMux(client, messageStore)
 	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	ln, err := net.Listen("tcp", serverAddr)
@@ -2126,6 +2295,11 @@ func main() {
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
+			if client.IsLoggedIn() || (client.Store != nil && client.Store.ID != nil) {
+				if err := removePairingQR(storeDir); err != nil {
+					logger.Warnf("Failed to remove pairing QR file: %v", err)
+				}
+			}
 			// Migrate any @lid JIDs from previous syncs to @s.whatsapp.net
 			go migrateLidJIDs(client, messageStore, logger)
 			// Request history sync to backfill chats with few stored messages
@@ -2161,16 +2335,19 @@ func main() {
 			return
 		}
 
-		// Print QR code for pairing with phone
-		for evt := range qrChan {
-			if evt.Event == "code" {
+		// Print QR code for pairing with phone; ensure last-qr.txt is removed once pairing finishes or exits.
+		if consumePairingQR(
+			storeDir,
+			qrChan,
+			func(code string) {
 				fmt.Println("\nScan this QR code with your WhatsApp app:")
-				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-				_ = os.WriteFile(filepath.Join(storeDir, "last-qr.txt"), []byte(evt.Code), 0644)
-			} else if evt.Event == "success" {
-				connected <- true
-				break
-			}
+				qrterminal.GenerateHalfBlock(code, qrterminal.L, os.Stdout)
+			},
+			func(op string, err error) {
+				logger.Warnf("Failed to %s pairing QR file: %v", op, err)
+			},
+		) {
+			connected <- true
 		}
 
 		// Wait for connection
@@ -2178,11 +2355,15 @@ func main() {
 		case <-connected:
 			fmt.Println("\nSuccessfully connected and authenticated!")
 		case <-time.After(3 * time.Minute):
+			_ = removePairingQR(storeDir)
 			logger.Errorf("Timeout waiting for QR code scan")
 			return
 		}
 	} else {
-		// Already logged in, just connect
+		// Already logged in, remove any stale pairing QR and connect
+		if err := removePairingQR(storeDir); err != nil {
+			logger.Warnf("Failed to remove stale pairing QR file: %v", err)
+		}
 		err = client.Connect()
 		if err != nil {
 			logger.Errorf("Failed to connect: %v", err)
@@ -2526,7 +2707,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				if msg.Message.Key != nil && msg.Message.Key.ID != nil {
 					msgID = *msg.Message.Key.ID
 				}
-				notifyLiveCaption(msgID, content)
+				notifyLiveCaption(chatJID, msgID, content)
 
 				// Get message timestamp
 				timestamp := time.Time{}

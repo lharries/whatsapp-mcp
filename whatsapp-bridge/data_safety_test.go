@@ -233,17 +233,15 @@ func (f *fakeSendClient) LookupChatName(messageStore *MessageStore, jid types.JI
 
 func TestSendHandlerRecordsMessageAndDeduplicatesEcho(t *testing.T) {
 	origStoreDir := storeDir
-	origToken := bridgeToken
-	origWarn := bridgeTokenWarnOnly
+	origStaging := mediaStagingDirOverride
 	dir := t.TempDir()
 	storeDir = dir
-	bridgeToken = ""
-	bridgeTokenWarnOnly = false
+	mediaStagingDirOverride = ""
 	t.Cleanup(func() {
 		storeDir = origStoreDir
-		bridgeToken = origToken
-		bridgeTokenWarnOnly = origWarn
+		mediaStagingDirOverride = origStaging
 	})
+	allowUnauthenticatedForTest(t)
 
 	store, err := NewMessageStore()
 	if err != nil {
@@ -428,8 +426,12 @@ func TestSendHandlerRecordsMessageAndDeduplicatesEcho(t *testing.T) {
 		t.Fatalf("message count after echo = %d, want 1", count)
 	}
 
-	// Also verify media send records media metadata and caption.
-	pdfPath := filepath.Join(dir, "sample.pdf")
+	// Also verify media send records media metadata and caption from default staging dir.
+	stagingDir := filepath.Join(dir, "staging")
+	if err := os.MkdirAll(stagingDir, 0755); err != nil {
+		t.Fatalf("mkdir staging: %v", err)
+	}
+	pdfPath := filepath.Join(stagingDir, "sample.pdf")
 	if err := os.WriteFile(pdfPath, []byte("%PDF-1.4 synthetic"), 0644); err != nil {
 		t.Fatalf("write sample.pdf: %v", err)
 	}
@@ -687,16 +689,11 @@ func newSyntheticOfflineClient(t *testing.T) *whatsmeow.Client {
 
 func TestSendHandlerReconcilesLockedLIDAndPropagatesMigrationFailure(t *testing.T) {
 	origStoreDir := storeDir
-	origToken := bridgeToken
-	origWarn := bridgeTokenWarnOnly
 	storeDir = t.TempDir()
-	bridgeToken = ""
-	bridgeTokenWarnOnly = false
 	t.Cleanup(func() {
 		storeDir = origStoreDir
-		bridgeToken = origToken
-		bridgeTokenWarnOnly = origWarn
 	})
+	allowUnauthenticatedForTest(t)
 
 	store, err := NewMessageStore()
 	if err != nil {
@@ -851,16 +848,11 @@ func TestSendHandlerReconcilesLockedLIDAndPropagatesMigrationFailure(t *testing.
 
 func TestHistorySyncReconcilesUnmappedLIDOutboundSend(t *testing.T) {
 	origStoreDir := storeDir
-	origToken := bridgeToken
-	origWarn := bridgeTokenWarnOnly
 	storeDir = t.TempDir()
-	bridgeToken = ""
-	bridgeTokenWarnOnly = false
 	t.Cleanup(func() {
 		storeDir = origStoreDir
-		bridgeToken = origToken
-		bridgeTokenWarnOnly = origWarn
 	})
+	allowUnauthenticatedForTest(t)
 
 	store, err := NewMessageStore()
 	if err != nil {

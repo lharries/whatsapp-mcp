@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Never route isolated loopback traffic through inherited proxy settings.
+# Never route isolated loopback traffic through inherited proxy settings,
+# and clear any inherited WhatsApp account/store env vars before isolation setup.
 unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+unset WHATSAPP_STORE_DIR WHATSAPP_MESSAGES_DB_PATH WHATSAPP_SESSION_DB_PATH WHATSAPP_API_BASE_URL
+unset WHATSAPP_BRIDGE_ENV WHATSAPP_PORT WHATSAPP_ACCOUNT WHATSAPP_EXPECTED_JID WHATSAPP_MEDIA_STAGING_DIR
+unset BRIDGE_TOKEN BRIDGE_TOKEN_MODE BRIDGE_ALLOW_UNAUTHENTICATED
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
@@ -28,7 +32,7 @@ EVIDENCE_DIR="$(cd "$EVIDENCE_DIR" && pwd)"
 
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/whatsapp-bridge-verify.XXXXXX")"
 SCRATCH="$(cd "$SCRATCH" && pwd)"
-mkdir -p "$SCRATCH/home" "$SCRATCH/store"
+mkdir -p "$SCRATCH/home" "$SCRATCH/store" "$SCRATCH/staging"
 
 case "$SCRATCH" in
   "$REPO_ROOT"*|*"Library/Application Support/binny-whatsapp"*)
@@ -91,12 +95,17 @@ GO_GOPATH="$(go env GOPATH)"
 SYNTHETIC_ENV_TOKEN="verify-env-token-${RUN_ID}"
 SYNTHETIC_FILE_TOKEN="verify-file-token-${RUN_ID}"
 SYNTHETIC_BRIDGE_ENV="$SCRATCH/bridge.env"
+SYNTHETIC_ACCOUNT="verify-synth"
+SYNTHETIC_EXPECTED_PHONE="15550100001"
+SYNTHETIC_EXPECTED_JID="${SYNTHETIC_EXPECTED_PHONE}@s.whatsapp.net"
 printf 'BRIDGE_TOKEN=%s\n' "$SYNTHETIC_FILE_TOKEN" > "$SYNTHETIC_BRIDGE_ENV"
 chmod 600 "$SYNTHETIC_BRIDGE_ENV"
 
 (
   export HOME="$SCRATCH/home" WHATSAPP_STORE_DIR="$SCRATCH/store"
   export WHATSAPP_PORT=0 WHATSAPP_OFFLINE=1
+  export WHATSAPP_ACCOUNT="$SYNTHETIC_ACCOUNT" WHATSAPP_EXPECTED_JID="$SYNTHETIC_EXPECTED_JID"
+  export WHATSAPP_MEDIA_STAGING_DIR="$SCRATCH/staging"
   export BRIDGE_TOKEN="$SYNTHETIC_ENV_TOKEN" BRIDGE_TOKEN_MODE="enforce"
   exec "$SCRATCH/whatsapp-bridge"
 ) >"$BRIDGE_LOG" 2>&1 &
@@ -116,17 +125,25 @@ done
 [ -n "$LISTEN_URL" ] || { echo "ERROR: timed out waiting for listening URL" >&2; cat "$BRIDGE_LOG" >&2 || true; exit 1; }
 
 # 3. Run Python E2E suite (validates bridge identity before seeding, drives HTTP + SQLite WAL + whatsapp.py).
+# Note: WHATSAPP_EXPECTED_JID is passed as VERIFY_EXPECTED_JID so offline unlinked bridge calls in
+# test_04 verify positive account match, while test_06 tests expected-identity verification explicitly.
 HOME="$SCRATCH/home" \
 VERIFY_SCRATCH_DIR="$SCRATCH" \
 VERIFY_EVIDENCE_DIR="$EVIDENCE_DIR" \
 VERIFY_REPO_ROOT="$REPO_ROOT" \
+VERIFY_BRIDGE_BIN="$SCRATCH/whatsapp-bridge" \
 VERIFY_BASE_URL="$LISTEN_URL" \
 VERIFY_EXPECTED_COMMIT="$BUILD_COMMIT" \
+VERIFY_EXPECTED_PHONE="$SYNTHETIC_EXPECTED_PHONE" \
+VERIFY_EXPECTED_JID="$SYNTHETIC_EXPECTED_JID" \
 VERIFY_FILE_TOKEN="$SYNTHETIC_FILE_TOKEN" \
 WHATSAPP_STORE_DIR="$SCRATCH/store" \
 WHATSAPP_MESSAGES_DB_PATH="$SCRATCH/store/messages.db" \
+WHATSAPP_SESSION_DB_PATH="$SCRATCH/store/whatsapp.db" \
 WHATSAPP_API_BASE_URL="${LISTEN_URL}/api" \
 WHATSAPP_BRIDGE_ENV="$SYNTHETIC_BRIDGE_ENV" \
+WHATSAPP_ACCOUNT="$SYNTHETIC_ACCOUNT" \
+WHATSAPP_MEDIA_STAGING_DIR="$SCRATCH/staging" \
 BRIDGE_TOKEN="$SYNTHETIC_ENV_TOKEN" \
 "$PYTHON_BIN" "$SCRIPT_DIR/verify_e2e.py" || EXIT_STATUS=$?
 

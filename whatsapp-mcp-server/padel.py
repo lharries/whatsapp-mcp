@@ -1,25 +1,23 @@
 import re
 import json
 import sqlite3
-import os
-import pathlib
 from datetime import datetime, timedelta
+import whatsapp
 
-SQLITE_BUSY_TIMEOUT_MS = 15000
+SQLITE_BUSY_TIMEOUT_MS = whatsapp.SQLITE_BUSY_TIMEOUT_MS
+MESSAGES_DB_PATH = whatsapp.MESSAGES_DB_PATH
 
-MESSAGES_DB_PATH = os.environ.get(
-    "WHATSAPP_MESSAGES_DB_PATH",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db'),
-)
+
+def _active_db_path(db_path=None) -> str:
+    if db_path is not None:
+        return db_path
+    if MESSAGES_DB_PATH != whatsapp.ACCOUNT_CONFIG.messages_db_path:
+        return MESSAGES_DB_PATH
+    return whatsapp.MESSAGES_DB_PATH
 
 
 def _connect_readonly(db_path=None) -> sqlite3.Connection:
-    path = db_path if db_path is not None else MESSAGES_DB_PATH
-    uri = f"{pathlib.Path(path).resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
-    conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
-    conn.execute("PRAGMA query_only = ON")
-    return conn
+    return whatsapp._connect_readonly(_active_db_path(db_path))
 
 DEFAULT_PADEL_MATCH_GROUPS = [
     # Tier 1: High-volume match posting groups
@@ -405,27 +403,33 @@ def find_padel_matches(date_from, date_to, time_from="00:00", time_to="23:59",
                        level_min=0.0, level_max=10.0, only_available=True):
     """Find available padel matches across WhatsApp groups within a date/time window."""
     try:
-        conn = _connect_readonly()
+        db_path = _active_db_path()
+        conn = _connect_readonly(db_path)
         cursor = conn.cursor()
 
-        group_jids = _get_padel_match_groups(cursor)
+        locked_jids = whatsapp._get_locked_chat_jids(conn, db_path)
+        group_jids = [g for g in _get_padel_match_groups(cursor) if g not in locked_jids]
+        if not group_jids:
+            return []
         now = datetime.now()
         ref_date = now
 
-        # Query messages from padel groups in last 7 days with match URLs
+        # Query messages from unlocked padel groups in last 7 days with match URLs
         placeholders = ",".join("?" for _ in group_jids)
         url_conditions = " OR ".join(f"m.content LIKE '%{p}%'" for p in MATCH_URL_PATTERNS)
+        lock_sql, lock_params = whatsapp._locked_clause("c", locked_jids)
 
         query = f"""
             SELECT m.content, m.timestamp, c.name
             FROM messages m
             JOIN chats c ON m.chat_jid = c.jid
             WHERE m.chat_jid IN ({placeholders})
+              AND {lock_sql}
               AND m.timestamp >= datetime('now', '-7 days')
               AND ({url_conditions})
             ORDER BY m.timestamp DESC
         """
-        cursor.execute(query, group_jids)
+        cursor.execute(query, (*group_jids, *lock_params))
         rows = cursor.fetchall()
 
         matches = []
@@ -496,24 +500,28 @@ def find_padel_matches(date_from, date_to, time_from="00:00", time_to="23:59",
 def discover_padel_groups(lookback_days=30):
     """Discover new padel groups by scanning all WhatsApp groups for match postings."""
     try:
-        conn = _connect_readonly()
+        db_path = _active_db_path()
+        conn = _connect_readonly(db_path)
         cursor = conn.cursor()
 
+        locked_jids = whatsapp._get_locked_chat_jids(conn, db_path)
         known_jids = set(_get_padel_match_groups(cursor))
 
         url_conditions = " OR ".join(f"m.content LIKE '%{p}%'" for p in MATCH_URL_PATTERNS)
+        lock_sql, lock_params = whatsapp._locked_clause("c", locked_jids)
 
         query = f"""
             SELECT c.jid, c.name, COUNT(*) as match_count, MAX(m.timestamp) as last_post
             FROM messages m
             JOIN chats c ON m.chat_jid = c.jid
             WHERE c.jid LIKE '%@g.us'
+              AND {lock_sql}
               AND m.timestamp >= datetime('now', '-{int(lookback_days)} days')
               AND ({url_conditions})
             GROUP BY c.jid
             ORDER BY match_count DESC
         """
-        cursor.execute(query)
+        cursor.execute(query, tuple(lock_params))
         rows = cursor.fetchall()
 
         known_groups = []

@@ -761,6 +761,8 @@ type fakeBackfillClient struct {
 	connected        bool
 	loggedIn         bool
 	lidMap           map[string]types.JID
+	resolvePNErr     error
+	lookupLIDErr     error
 	unavailableCalls []fakeUnavailableCall
 	historyCalls     []fakeHistoryCall
 	onUnavailable    func(chat, sender types.JID, id string) error
@@ -777,6 +779,33 @@ func (f *fakeBackfillClient) ResolveChatJID(jid types.JID) types.JID {
 		}
 	}
 	return jid
+}
+
+func (f *fakeBackfillClient) ResolvePNForLID(lid types.JID) (types.JID, bool, error) {
+	if f.resolvePNErr != nil {
+		return types.JID{}, false, f.resolvePNErr
+	}
+	if f.lidMap != nil {
+		if pn, ok := f.lidMap[lid.ToNonAD().String()]; ok && !pn.IsEmpty() {
+			return pn, true, nil
+		}
+	}
+	return types.JID{}, false, nil
+}
+
+func (f *fakeBackfillClient) LookupLIDForPN(pn types.JID) (types.JID, bool, error) {
+	if f.lookupLIDErr != nil {
+		return types.JID{}, false, f.lookupLIDErr
+	}
+	pnStr := pn.ToNonAD().String()
+	for lidStr, mappedPN := range f.lidMap {
+		if mappedPN.ToNonAD().String() == pnStr {
+			if lid, err := types.ParseJID(lidStr); err == nil && !lid.IsEmpty() {
+				return lid, true, nil
+			}
+		}
+	}
+	return types.JID{}, false, nil
 }
 
 func (f *fakeBackfillClient) GenerateMessageID() types.MessageID {
@@ -917,22 +946,26 @@ func TestBackfillVCardAuthAndValidation(t *testing.T) {
 }
 
 func TestBackfillVCardRefusesLockedChat(t *testing.T) {
-	defer func(old string, warn bool) { bridgeToken, bridgeTokenWarnOnly = old, warn }(bridgeToken, bridgeTokenWarnOnly)
-	bridgeToken = ""
-	bridgeTokenWarnOnly = false
+	allowUnauthenticatedForTest(t)
 
 	lockedPN := "15550100310@s.whatsapp.net"
 	lockedLID := "99990000000310@lid"
+	pnWithLockedLID := "15550100311@s.whatsapp.net"
+	lockedAliasLID := "99990000000311@lid"
 	store := newTestMessageStore(t, lockedPN, "Synthetic Locked Chat")
 	if err := store.SetChatLocked(lockedPN, true); err != nil {
 		t.Fatalf("lock chat: %v", err)
+	}
+	if err := store.SetChatLocked(lockedAliasLID, true); err != nil {
+		t.Fatalf("lock lid alias: %v", err)
 	}
 
 	fake := &fakeBackfillClient{
 		connected: true,
 		loggedIn:  true,
 		lidMap: map[string]types.JID{
-			lockedLID: types.NewJID("15550100310", types.DefaultUserServer),
+			lockedLID:      types.NewJID("15550100310", types.DefaultUserServer),
+			lockedAliasLID: types.NewJID("15550100311", types.DefaultUserServer),
 		},
 	}
 	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()))
@@ -940,7 +973,8 @@ func TestBackfillVCardRefusesLockedChat(t *testing.T) {
 	rec := postBackfill(handler, `{
 		"targets": [
 			{"chat_jid": "15550100310@s.whatsapp.net", "message_id": "LOCKED_MSG_1"},
-			{"chat_jid": "99990000000310@lid", "message_id": "LOCKED_MSG_2"}
+			{"chat_jid": "99990000000310@lid", "message_id": "LOCKED_MSG_2"},
+			{"chat_jid": "`+pnWithLockedLID+`", "message_id": "LOCKED_MSG_3"}
 		]
 	}`, nil)
 	if rec.Code != http.StatusOK {
@@ -961,9 +995,7 @@ func TestBackfillVCardRefusesLockedChat(t *testing.T) {
 }
 
 func TestBackfillVCardUnavailableRequestFromMeAndUpgrade(t *testing.T) {
-	defer func(old string, warn bool) { bridgeToken, bridgeTokenWarnOnly = old, warn }(bridgeToken, bridgeTokenWarnOnly)
-	bridgeToken = ""
-	bridgeTokenWarnOnly = false
+	allowUnauthenticatedForTest(t)
 
 	chatJID := "15550100320@s.whatsapp.net"
 	groupJID := "120363000000000320@g.us"
@@ -1044,9 +1076,7 @@ func TestBackfillVCardUnavailableRequestFromMeAndUpgrade(t *testing.T) {
 }
 
 func TestBackfillVCardHistorySyncFallbackAnchorAndNow(t *testing.T) {
-	defer func(old string, warn bool) { bridgeToken, bridgeTokenWarnOnly = old, warn }(bridgeToken, bridgeTokenWarnOnly)
-	bridgeToken = ""
-	bridgeTokenWarnOnly = false
+	allowUnauthenticatedForTest(t)
 
 	chatAnchor := "15550100330@s.whatsapp.net"
 	chatDBAnchor := "15550100331@s.whatsapp.net"
@@ -1151,9 +1181,7 @@ func TestBackfillVCardHistorySyncFallbackAnchorAndNow(t *testing.T) {
 }
 
 func TestBackfillVCardDisconnectedAndNotFound(t *testing.T) {
-	defer func(old string, warn bool) { bridgeToken, bridgeTokenWarnOnly = old, warn }(bridgeToken, bridgeTokenWarnOnly)
-	bridgeToken = ""
-	bridgeTokenWarnOnly = false
+	allowUnauthenticatedForTest(t)
 
 	chatJID := "15550100340@s.whatsapp.net"
 	store := newTestMessageStore(t, chatJID, "Synthetic NotFound Chat")
@@ -1193,9 +1221,7 @@ func TestBackfillVCardDisconnectedAndNotFound(t *testing.T) {
 }
 
 func TestBackfillVCardCandidateFilteringClaimingAndSelfSender(t *testing.T) {
-	defer func(old string, warn bool) { bridgeToken, bridgeTokenWarnOnly = old, warn }(bridgeToken, bridgeTokenWarnOnly)
-	bridgeToken = ""
-	bridgeTokenWarnOnly = false
+	allowUnauthenticatedForTest(t)
 
 	chatFilter := "15550100350@s.whatsapp.net"
 	chatAmbig := "15550100351@s.whatsapp.net"

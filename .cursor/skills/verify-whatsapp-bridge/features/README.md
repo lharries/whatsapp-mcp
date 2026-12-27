@@ -10,7 +10,8 @@ Maintained index of user-facing behaviors for `whatsapp-bridge` and `whatsapp-mc
 
 ## Features
 
-- [Status and token auth boundary](./status-and-auth.md): `GET /api/status` identity/commit and `BRIDGE_TOKEN` enforcement across protected endpoints and Python header resolution.
+- [Status and token auth boundary](./status-and-auth.md): unauthenticated `GET /api/status` (phone redacted + expected-identity match), fail-closed `BRIDGE_TOKEN` enforcement, explicit opt-out, and Python header resolution.
 - [SQLite WAL concurrency and busy retry](./sqlite-wal-concurrency.md): WAL mode initialization, deterministic held-write-transaction overlap with MCP and bridge HTTP reads, and Go `SQLITE_BUSY` retry.
-- [Storage and MCP read paths](./storage-and-mcp-reads.md): synthetic chat, message, contact, cached media, and vCard reads through bridge endpoints and `whatsapp.py` (including pinned known defect on tied `last_message_time`).
-- [Locked-chat exclusion](./locked-chat-exclusion.md): excluding `chats.locked = 1` from `/api/backfill-vcard` and broad `whatsapp.py` queries while documenting explicit single-chat lookup.
+- [Storage and MCP read paths](./storage-and-mcp-reads.md): synthetic chat, message, contact, cached media, and vCard reads through bridge endpoints and `whatsapp.py`.
+- [Locked-chat exclusion](./locked-chat-exclusion.md): excluding `chats.locked = 1` (and locked `@lid` aliases) across bridge endpoints (`/api/backfill-vcard`, `/api/download`, `/api/refetch-caption`) and all agent-facing Python MCP reads (`whatsapp.py` and `padel.py`), while keeping explicit `list_messages(chat_jid=...)` and `/api/send`.
+- [Media staging, pairing QR, and account configuration](./media-staging-and-account-config.md): `/api/send` `media_path` staging confinement, `last-qr.txt` `0600` permissions and cleanup, and explicit account/identity binding checks.
