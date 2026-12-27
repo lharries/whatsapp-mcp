@@ -1,4 +1,4 @@
-.PHONY: build test vet
+.PHONY: build test vet verify
 
 build:
 	./whatsapp-bridge/build.sh "$(OUT)"
@@ -8,3 +8,6 @@ test:
 
 vet:
 	cd whatsapp-bridge && CGO_ENABLED=1 go vet ./...
+
+verify:
+	.cursor/skills/verify-whatsapp-bridge/scripts/verify

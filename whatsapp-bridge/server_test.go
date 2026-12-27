@@ -15,7 +15,7 @@ import (
 )
 
 func TestStartRESTServerEphemeralLoopback(t *testing.T) {
-	srv, ln, err := startRESTServer(nil, nil, 0)
+	srv, ln, err := startRESTServer(nil, nil, bridgeConfig{Port: 0}, newCaptionWaiters())
 	if err != nil {
 		t.Fatalf("startRESTServer: %v", err)
 	}
@@ -32,20 +32,16 @@ func TestStartRESTServerEphemeralLoopback(t *testing.T) {
 }
 
 func TestOfflineNilClientGuardsDoNotPanic(t *testing.T) {
-	origStoreDir := storeDir
-	storeDir = t.TempDir()
-	t.Cleanup(func() {
-		storeDir = origStoreDir
-	})
-	allowUnauthenticatedForTest(t)
+	dir := t.TempDir()
+	cfg := allowUnauthenticatedConfig(dir)
 
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(dir)
 	if err != nil {
 		t.Fatalf("NewMessageStore: %v", err)
 	}
 	defer store.Close()
 
-	mux := newRESTMux(nil, store)
+	mux := newRESTMux(nil, store, cfg, newCaptionWaiters())
 
 	// /api/send with nil client returns 500 JSON cleanly.
 	req := httptest.NewRequest(http.MethodPost, "/api/send", bytes.NewBufferString(`{"recipient":"15550100001@s.whatsapp.net","message":"hi"}`))
@@ -91,12 +87,9 @@ func TestOfflineNilClientGuardsDoNotPanic(t *testing.T) {
 }
 
 func TestStoreMessageRetriesRealSQLiteBusy(t *testing.T) {
-	origStoreDir := storeDir
 	dir := t.TempDir()
-	storeDir = dir
-	t.Cleanup(func() { storeDir = origStoreDir })
 
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(dir)
 	if err != nil {
 		t.Fatalf("NewMessageStore: %v", err)
 	}

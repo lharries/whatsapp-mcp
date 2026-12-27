@@ -27,11 +27,7 @@ import (
 )
 
 func TestMigrateLidJIDAtomicAndLockPreserving(t *testing.T) {
-	origStoreDir := storeDir
-	storeDir = t.TempDir()
-	t.Cleanup(func() { storeDir = origStoreDir })
-
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewMessageStore: %v", err)
 	}
@@ -232,18 +228,10 @@ func (f *fakeSendClient) LookupChatName(messageStore *MessageStore, jid types.JI
 }
 
 func TestSendHandlerRecordsMessageAndDeduplicatesEcho(t *testing.T) {
-	origStoreDir := storeDir
-	origStaging := mediaStagingDirOverride
 	dir := t.TempDir()
-	storeDir = dir
-	mediaStagingDirOverride = ""
-	t.Cleanup(func() {
-		storeDir = origStoreDir
-		mediaStagingDirOverride = origStaging
-	})
-	allowUnauthenticatedForTest(t)
+	cfg := allowUnauthenticatedConfig(dir)
 
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(dir)
 	if err != nil {
 		t.Fatalf("NewMessageStore: %v", err)
 	}
@@ -264,7 +252,7 @@ func TestSendHandlerRecordsMessageAndDeduplicatesEcho(t *testing.T) {
 		},
 	}
 
-	handler := newSendHandler(fc, store)
+	handler := newSendHandler(fc, store, cfg)
 
 	// Send via /api/send using @lid recipient; should resolve and store under pnJID.
 	req := httptest.NewRequest(http.MethodPost, "/api/send", bytes.NewBufferString(
@@ -339,7 +327,7 @@ func TestSendHandlerRecordsMessageAndDeduplicatesEcho(t *testing.T) {
 		Message: &waProto.Message{
 			Conversation: proto.String("sent before lid mapping existed"),
 		},
-	}, waLog.Noop)
+	}, waLog.Noop, nil)
 
 	var totalAcrossChats, lidChatLeft int
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id = 'WA-SENT-UNMAPPED-LID'`).Scan(&totalAcrossChats); err != nil {
@@ -416,7 +404,7 @@ func TestSendHandlerRecordsMessageAndDeduplicatesEcho(t *testing.T) {
 			Conversation: proto.String("hello from api send"),
 		},
 	}
-	handleMessage(nil, store, echoEvt, waLog.Noop)
+	handleMessage(nil, store, echoEvt, waLog.Noop, nil)
 
 	var count int
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE chat_jid = ?`, pnJID).Scan(&count); err != nil {
@@ -534,12 +522,9 @@ func runUnderRealSQLiteBusy(t *testing.T, store *MessageStore, dbPath string, wr
 }
 
 func TestSQLiteBusyRetryOnRemainingWrites(t *testing.T) {
-	origStoreDir := storeDir
 	dir := t.TempDir()
-	storeDir = dir
-	t.Cleanup(func() { storeDir = origStoreDir })
 
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(dir)
 	if err != nil {
 		t.Fatalf("NewMessageStore: %v", err)
 	}
@@ -688,14 +673,10 @@ func newSyntheticOfflineClient(t *testing.T) *whatsmeow.Client {
 }
 
 func TestSendHandlerReconcilesLockedLIDAndPropagatesMigrationFailure(t *testing.T) {
-	origStoreDir := storeDir
-	storeDir = t.TempDir()
-	t.Cleanup(func() {
-		storeDir = origStoreDir
-	})
-	allowUnauthenticatedForTest(t)
+	dir := t.TempDir()
+	cfg := allowUnauthenticatedConfig(dir)
 
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(dir)
 	if err != nil {
 		t.Fatalf("NewMessageStore: %v", err)
 	}
@@ -741,7 +722,7 @@ func TestSendHandlerReconcilesLockedLIDAndPropagatesMigrationFailure(t *testing.
 			lid2: parsedPN2,
 		},
 	}
-	handler := newSendHandler(fc, store)
+	handler := newSendHandler(fc, store, cfg)
 
 	fc.nextResp = whatsmeow.SendResponse{ID: "WA-SENT-LOCKED-1", Timestamp: sentTS}
 	req := httptest.NewRequest(http.MethodPost, "/api/send", bytes.NewBufferString(
@@ -847,14 +828,10 @@ func TestSendHandlerReconcilesLockedLIDAndPropagatesMigrationFailure(t *testing.
 }
 
 func TestHistorySyncReconcilesUnmappedLIDOutboundSend(t *testing.T) {
-	origStoreDir := storeDir
-	storeDir = t.TempDir()
-	t.Cleanup(func() {
-		storeDir = origStoreDir
-	})
-	allowUnauthenticatedForTest(t)
+	dir := t.TempDir()
+	cfg := allowUnauthenticatedConfig(dir)
 
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(dir)
 	if err != nil {
 		t.Fatalf("NewMessageStore: %v", err)
 	}
@@ -875,7 +852,7 @@ func TestHistorySyncReconcilesUnmappedLIDOutboundSend(t *testing.T) {
 		lidToPN:   map[string]types.JID{}, // unmapped at send time
 		nextResp:  whatsmeow.SendResponse{ID: "WA-HIST-DEDUP-1", Timestamp: sentTS},
 	}
-	handler := newSendHandler(fc, store)
+	handler := newSendHandler(fc, store, cfg)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/send", bytes.NewBufferString(
 		`{"recipient":"`+unmappedLID+`","message":"sent while lid was unmapped"}`,
@@ -915,7 +892,7 @@ func TestHistorySyncReconcilesUnmappedLIDOutboundSend(t *testing.T) {
 			},
 		},
 	}
-	handleHistorySync(client, store, histEvt, waLog.Noop)
+	handleHistorySync(client, store, histEvt, waLog.Noop, nil)
 
 	var totalRows, pnRows, lidChats int
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id = 'WA-HIST-DEDUP-1'`).Scan(&totalRows); err != nil {
@@ -933,11 +910,7 @@ func TestHistorySyncReconcilesUnmappedLIDOutboundSend(t *testing.T) {
 }
 
 func TestLiveMessageReconcileFailureAbortsWriteAndMasksLogs(t *testing.T) {
-	origStoreDir := storeDir
-	storeDir = t.TempDir()
-	t.Cleanup(func() { storeDir = origStoreDir })
-
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewMessageStore: %v", err)
 	}
@@ -1003,7 +976,7 @@ func TestLiveMessageReconcileFailureAbortsWriteAndMasksLogs(t *testing.T) {
 			Message: &waProto.Message{
 				Conversation: proto.String("must not appear in unlocked pn chat"),
 			},
-		}, capLog)
+		}, capLog, nil)
 	}
 
 	var pnChats, pnMsgs, lidMsgs int

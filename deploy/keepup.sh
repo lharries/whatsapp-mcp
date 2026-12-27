@@ -25,6 +25,34 @@ has_port_proc() {
   return 1
 }
 
+ensure_serve() {
+  local port="$1" serv
+  serv="$("$TS" serve status 2>/dev/null)"
+  if echo "$serv" | grep -q "127.0.0.1:$port"; then
+    echo 1
+    return
+  fi
+  "$TS" serve --bg --tcp "$port" "tcp://127.0.0.1:$port" >/dev/null 2>&1 || echo "$(now) tailscale serve $port failed" >> "$LOG"
+  serv="$("$TS" serve status 2>/dev/null)"
+  if echo "$serv" | grep -q "127.0.0.1:$port"; then
+    echo 1
+  else
+    echo 0
+  fi
+}
+
+ensure_bridge() {
+  local label="$1" port="$2" script="$3" logfile="$4" ok="$5"
+  if [ "$ok" -eq 0 ]; then
+    if has_port_proc "$port" || lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+      echo "$(now) $label not logged_in yet (process/listen present; may need QR)" >> "$LOG"
+    else
+      echo "$(now) $label down, starting" >> "$LOG"
+      /usr/bin/nohup /bin/bash "$DIR/$script" >> "$DIR/$logfile" 2>&1 < /dev/null &
+    fi
+  fi
+}
+
 SG_JSON=$(status 8080)
 IN_JSON=$(status 8081)
 sg_ok=0; in_ok=0
@@ -39,37 +67,12 @@ if [ -x "$TS" ]; then
     sleep 2
     "$TS" up >/dev/null 2>&1 || true
   fi
-  SERV=$("$TS" serve status 2>/dev/null)
-  echo "$SERV" | grep -q '127.0.0.1:8080' && serve0=1
-  echo "$SERV" | grep -q '127.0.0.1:8081' && serve1=1
-  if [ $serve0 -eq 0 ]; then
-    "$TS" serve --bg --tcp 8080 tcp://127.0.0.1:8080 >/dev/null 2>&1 || echo "$(now) tailscale serve 8080 failed" >> "$LOG"
-    SERV=$("$TS" serve status 2>/dev/null)
-    echo "$SERV" | grep -q '127.0.0.1:8080' && serve0=1
-  fi
-  if [ $serve1 -eq 0 ]; then
-    "$TS" serve --bg --tcp 8081 tcp://127.0.0.1:8081 >/dev/null 2>&1 || echo "$(now) tailscale serve 8081 failed" >> "$LOG"
-    SERV=$("$TS" serve status 2>/dev/null)
-    echo "$SERV" | grep -q '127.0.0.1:8081' && serve1=1
-  fi
+  serve0=$(ensure_serve 8080)
+  serve1=$(ensure_serve 8081)
 fi
 
-if [ $sg_ok -eq 0 ]; then
-  if has_port_proc 8080 || lsof -nP -iTCP:8080 -sTCP:LISTEN >/dev/null 2>&1; then
-    echo "$(now) SG not logged_in yet (process/listen present; may need QR)" >> "$LOG"
-  else
-    echo "$(now) SG down, starting" >> "$LOG"
-    /usr/bin/nohup /bin/bash "$DIR/start-sg.sh" >> "$DIR/sg-bridge.log" 2>&1 < /dev/null &
-  fi
-fi
-if [ $in_ok -eq 0 ]; then
-  if has_port_proc 8081 || lsof -nP -iTCP:8081 -sTCP:LISTEN >/dev/null 2>&1; then
-    echo "$(now) India not logged_in yet (process/listen present; may need QR)" >> "$LOG"
-  else
-    echo "$(now) India down, starting" >> "$LOG"
-    /usr/bin/nohup /bin/bash "$DIR/start-india.sh" >> "$DIR/india-bridge.log" 2>&1 < /dev/null &
-  fi
-fi
+ensure_bridge SG 8080 start-sg.sh sg-bridge.log "$sg_ok"
+ensure_bridge India 8081 start-india.sh india-bridge.log "$in_ok"
 
 STATE="sg=$sg_ok india=$in_ok serve0=$serve0 serve1=$serve1"
 printf '{"ts":"%s","sg_ok":%s,"india_ok":%s,"serve_8080":%s,"serve_8081":%s}\n' "$(now)" "$sg_ok" "$in_ok" "$serve0" "$serve1" > "$HEALTH"

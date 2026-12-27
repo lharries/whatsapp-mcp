@@ -511,7 +511,7 @@ func TestHandleMessageAndHistorySyncStoreContacts(t *testing.T) {
 			},
 		},
 	}
-	handleMessage(nil, store, liveSingle, waLog.Noop)
+	handleMessage(nil, store, liveSingle, waLog.Noop, nil)
 
 	// 2. Live wrapped ContactsArrayMessage
 	liveArray := &events.Message{
@@ -543,7 +543,7 @@ func TestHandleMessageAndHistorySyncStoreContacts(t *testing.T) {
 			},
 		},
 	}
-	handleMessage(nil, store, liveArray, waLog.Noop)
+	handleMessage(nil, store, liveArray, waLog.Noop, nil)
 
 	// 3. History sync ContactMessage + ContactsArrayMessage
 	histEvt := &events.HistorySync{
@@ -597,7 +597,7 @@ func TestHandleMessageAndHistorySyncStoreContacts(t *testing.T) {
 			},
 		},
 	}
-	handleHistorySync(nil, store, histEvt, waLog.Noop)
+	handleHistorySync(nil, store, histEvt, waLog.Noop, nil)
 
 	wantRows := map[string]struct {
 		content   string
@@ -873,14 +873,15 @@ func postBackfill(handler http.HandlerFunc, body string, headers map[string]stri
 }
 
 func TestBackfillVCardAuthAndValidation(t *testing.T) {
-	defer func(old string, warn bool) { bridgeToken, bridgeTokenWarnOnly = old, warn }(bridgeToken, bridgeTokenWarnOnly)
-	bridgeToken = "synthetic-bridge-token"
-	bridgeTokenWarnOnly = false
+	authCfg := bridgeConfig{
+		Token:         "synthetic-bridge-token",
+		TokenWarnOnly: false,
+	}
 
 	chatJID := "15550100301@s.whatsapp.net"
 	store := newTestMessageStore(t, chatJID, "Synthetic Auth Chat")
 	fake := &fakeBackfillClient{connected: true, loggedIn: true}
-	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()))
+	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()), authCfg)
 
 	// 1. GET -> 405
 	getRec := httptest.NewRecorder()
@@ -946,8 +947,6 @@ func TestBackfillVCardAuthAndValidation(t *testing.T) {
 }
 
 func TestBackfillVCardRefusesLockedChat(t *testing.T) {
-	allowUnauthenticatedForTest(t)
-
 	lockedPN := "15550100310@s.whatsapp.net"
 	lockedLID := "99990000000310@lid"
 	pnWithLockedLID := "15550100311@s.whatsapp.net"
@@ -968,7 +967,7 @@ func TestBackfillVCardRefusesLockedChat(t *testing.T) {
 			lockedAliasLID: types.NewJID("15550100311", types.DefaultUserServer),
 		},
 	}
-	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()))
+	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()), allowUnauthenticatedConfig(""))
 
 	rec := postBackfill(handler, `{
 		"targets": [
@@ -995,8 +994,6 @@ func TestBackfillVCardRefusesLockedChat(t *testing.T) {
 }
 
 func TestBackfillVCardUnavailableRequestFromMeAndUpgrade(t *testing.T) {
-	allowUnauthenticatedForTest(t)
-
 	chatJID := "15550100320@s.whatsapp.net"
 	groupJID := "120363000000000320@g.us"
 	store := newTestMessageStore(t, chatJID, "Synthetic DM")
@@ -1027,7 +1024,7 @@ func TestBackfillVCardUnavailableRequestFromMeAndUpgrade(t *testing.T) {
 			return nil
 		},
 	}
-	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()))
+	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()), allowUnauthenticatedConfig(""))
 
 	rec := postBackfill(handler, `{
 		"targets": [
@@ -1076,8 +1073,6 @@ func TestBackfillVCardUnavailableRequestFromMeAndUpgrade(t *testing.T) {
 }
 
 func TestBackfillVCardHistorySyncFallbackAnchorAndNow(t *testing.T) {
-	allowUnauthenticatedForTest(t)
-
 	chatAnchor := "15550100330@s.whatsapp.net"
 	chatDBAnchor := "15550100331@s.whatsapp.net"
 	chatNow := "15550100332@s.whatsapp.net"
@@ -1118,7 +1113,7 @@ func TestBackfillVCardHistorySyncFallbackAnchorAndNow(t *testing.T) {
 		},
 	}
 
-	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(fixedNow))
+	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(fixedNow), allowUnauthenticatedConfig(""))
 	rec := postBackfill(handler, `{
 		"targets": [
 			{
@@ -1181,14 +1176,12 @@ func TestBackfillVCardHistorySyncFallbackAnchorAndNow(t *testing.T) {
 }
 
 func TestBackfillVCardDisconnectedAndNotFound(t *testing.T) {
-	allowUnauthenticatedForTest(t)
-
 	chatJID := "15550100340@s.whatsapp.net"
 	store := newTestMessageStore(t, chatJID, "Synthetic NotFound Chat")
 
 	// 1. Disconnected client returns error without panicking.
 	disconnected := &fakeBackfillClient{connected: false, loggedIn: false}
-	h1 := newBackfillVCardHandler(disconnected, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()))
+	h1 := newBackfillVCardHandler(disconnected, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()), allowUnauthenticatedConfig(""))
 	rec := postBackfill(h1, `{"targets":[{"chat_jid":"15550100340@s.whatsapp.net","message_id":"MISSING_1"}]}`, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("disconnected status = %d, want 200", rec.Code)
@@ -1203,7 +1196,7 @@ func TestBackfillVCardDisconnectedAndNotFound(t *testing.T) {
 
 	// 2. Connected client where neither peer request populates a vcard reports not_found.
 	connected := &fakeBackfillClient{connected: true, loggedIn: true}
-	h2 := newBackfillVCardHandler(connected, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()))
+	h2 := newBackfillVCardHandler(connected, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()), allowUnauthenticatedConfig(""))
 	rec2 := postBackfill(h2, `{"targets":[{"chat_jid":"15550100340@s.whatsapp.net","message_id":"STILL_MISSING"}]}`, nil)
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("not_found status = %d, want 200", rec2.Code)
@@ -1221,8 +1214,6 @@ func TestBackfillVCardDisconnectedAndNotFound(t *testing.T) {
 }
 
 func TestBackfillVCardCandidateFilteringClaimingAndSelfSender(t *testing.T) {
-	allowUnauthenticatedForTest(t)
-
 	chatFilter := "15550100350@s.whatsapp.net"
 	chatAmbig := "15550100351@s.whatsapp.net"
 	chatSelfDM := "15550100352@s.whatsapp.net"
@@ -1260,7 +1251,7 @@ func TestBackfillVCardCandidateFilteringClaimingAndSelfSender(t *testing.T) {
 		},
 	}
 
-	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(fixedNow))
+	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(fixedNow), allowUnauthenticatedConfig(""))
 	rec := postBackfill(handler, `{
 		"targets": [
 			{
@@ -1503,7 +1494,7 @@ func TestHandleHistorySyncOlderPagePreservesActiveChatLastMessageTime(t *testing
 		},
 	}
 
-	handleHistorySync(nil, store, histEvt, waLog.Noop)
+	handleHistorySync(nil, store, histEvt, waLog.Noop, nil)
 
 	// Historical vCard must have been stored, while activeChat's last_message_time stays at recentTS.
 	var storedContent string
@@ -1545,12 +1536,9 @@ func TestHandleHistorySyncOlderPagePreservesActiveChatLastMessageTime(t *testing
 }
 
 func TestNewMessageStoreEnablesWALAndBusyTimeout(t *testing.T) {
-	origStoreDir := storeDir
 	tmpDir := t.TempDir()
-	storeDir = tmpDir
-	t.Cleanup(func() { storeDir = origStoreDir })
 
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(tmpDir)
 	if err != nil {
 		t.Fatalf("NewMessageStore() failed: %v", err)
 	}
@@ -1594,12 +1582,9 @@ func TestNewMessageStoreEnablesWALAndBusyTimeout(t *testing.T) {
 }
 
 func TestConcurrentReadTransactionDoesNotBlockWrites(t *testing.T) {
-	origStoreDir := storeDir
 	tmpDir := t.TempDir()
-	storeDir = tmpDir
-	t.Cleanup(func() { storeDir = origStoreDir })
 
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(tmpDir)
 	if err != nil {
 		t.Fatalf("NewMessageStore() failed: %v", err)
 	}

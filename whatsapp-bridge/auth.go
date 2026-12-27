@@ -21,27 +21,46 @@ func parseEnvBool(v string) bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
-// bridgeToken is read once from BRIDGE_TOKEN. Empty fails closed unless
-// BRIDGE_ALLOW_UNAUTHENTICATED=1 (or true) is explicitly set for local dev/tests.
-// The value is never logged.
-var bridgeToken = strings.TrimSpace(os.Getenv("BRIDGE_TOKEN"))
+// bridgeConfig holds runtime bridge settings loaded once from environment
+// variables (or constructed explicitly in tests) so handlers and helpers do not
+// rely on package-wide mutable globals.
+type bridgeConfig struct {
+	StoreDir             string
+	Port                 int
+	Offline              bool
+	Token                string
+	TokenWarnOnly        bool
+	AllowUnauthenticated bool
+	AccountName          string
+	ExpectedIdentity     string
+	MediaStagingDir      string
+	Commit               string
+}
 
-// bridgeTokenWarnOnly (BRIDGE_TOKEN_MODE=warn) lets unauthenticated calls
-// through when BRIDGE_TOKEN is configured, logging them so callers can migrate
-// before enforcing. Any other value (or unset) enforces.
-var bridgeTokenWarnOnly = strings.EqualFold(strings.TrimSpace(os.Getenv("BRIDGE_TOKEN_MODE")), "warn")
-
-// bridgeAllowUnauthenticated (BRIDGE_ALLOW_UNAUTHENTICATED=1|true) is an
-// explicit opt-out for isolated local development and tests when BRIDGE_TOKEN
-// is empty. Setting BRIDGE_TOKEN always re-enables token checks.
-var bridgeAllowUnauthenticated = parseEnvBool(os.Getenv("BRIDGE_ALLOW_UNAUTHENTICATED"))
-
-// Account configuration read from environment variables; never logged raw.
-var (
-	accountName             = strings.TrimSpace(os.Getenv("WHATSAPP_ACCOUNT"))
-	expectedIdentity        = strings.TrimSpace(os.Getenv("WHATSAPP_EXPECTED_JID"))
-	mediaStagingDirOverride = strings.TrimSpace(os.Getenv("WHATSAPP_MEDIA_STAGING_DIR"))
-)
+func loadBridgeConfigFromEnv() bridgeConfig {
+	storeDir := "store"
+	if v := os.Getenv("WHATSAPP_STORE_DIR"); v != "" {
+		storeDir = v
+	}
+	port := 8080
+	if v := os.Getenv("WHATSAPP_PORT"); v != "" {
+		if p, err := fmt.Sscanf(v, "%d", &port); p != 1 || err != nil || port < 0 {
+			port = 8080
+		}
+	}
+	return bridgeConfig{
+		StoreDir:             storeDir,
+		Port:                 port,
+		Offline:              parseEnvBool(os.Getenv("WHATSAPP_OFFLINE")),
+		Token:                strings.TrimSpace(os.Getenv("BRIDGE_TOKEN")),
+		TokenWarnOnly:        strings.EqualFold(strings.TrimSpace(os.Getenv("BRIDGE_TOKEN_MODE")), "warn"),
+		AllowUnauthenticated: parseEnvBool(os.Getenv("BRIDGE_ALLOW_UNAUTHENTICATED")),
+		AccountName:          strings.TrimSpace(os.Getenv("WHATSAPP_ACCOUNT")),
+		ExpectedIdentity:     strings.TrimSpace(os.Getenv("WHATSAPP_EXPECTED_JID")),
+		MediaStagingDir:      strings.TrimSpace(os.Getenv("WHATSAPP_MEDIA_STAGING_DIR")),
+		Commit:               buildCommit,
+	}
+}
 
 // bridgeTokenHeaders are accepted in order. X-Inbox-Live-Token is kept for
 // the Inbox Live alert script, which already sends it.
@@ -58,9 +77,9 @@ func writeUnauthorized(w http.ResponseWriter) {
 // BRIDGE_ALLOW_UNAUTHENTICATED is explicitly enabled. When BRIDGE_TOKEN is set,
 // a matching header is required (constant-time compare) unless warn mode is
 // explicitly selected.
-func requireBridgeToken(w http.ResponseWriter, r *http.Request) bool {
-	if bridgeToken == "" {
-		if bridgeAllowUnauthenticated {
+func (cfg bridgeConfig) requireBridgeToken(w http.ResponseWriter, r *http.Request) bool {
+	if cfg.Token == "" {
+		if cfg.AllowUnauthenticated {
 			return true
 		}
 		fmt.Printf("auth: rejected %s %s (BRIDGE_TOKEN is not configured; fail closed)\n", r.Method, r.URL.Path)
@@ -69,11 +88,11 @@ func requireBridgeToken(w http.ResponseWriter, r *http.Request) bool {
 	}
 	for _, h := range bridgeTokenHeaders {
 		got := strings.TrimSpace(r.Header.Get(h))
-		if got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(bridgeToken)) == 1 {
+		if got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(cfg.Token)) == 1 {
 			return true
 		}
 	}
-	if bridgeTokenWarnOnly {
+	if cfg.TokenWarnOnly {
 		fmt.Printf("auth: WOULD reject %s %s (missing or wrong token; warn mode)\n", r.Method, r.URL.Path)
 		return true
 	}
@@ -200,11 +219,15 @@ func isChatLocked(resolver lidResolver, store *MessageStore, rawChatJID string) 
 	return false, nil
 }
 
-func resolveMediaStagingDir() string {
-	if mediaStagingDirOverride != "" {
-		return mediaStagingDirOverride
+func (cfg bridgeConfig) resolveMediaStagingDir() string {
+	if cfg.MediaStagingDir != "" {
+		return cfg.MediaStagingDir
 	}
-	return filepath.Join(storeDir, "staging")
+	dir := cfg.StoreDir
+	if dir == "" {
+		dir = "store"
+	}
+	return filepath.Join(dir, "staging")
 }
 
 func isPathStrictlyInside(target, root string) bool {
@@ -219,7 +242,7 @@ func isPathStrictlyInside(target, root string) bool {
 // segments that resolves (after symlinks) strictly inside the configured media
 // staging directory. Paths outside the staging directory are rejected before
 // touching the target on disk.
-func validateStagedMediaPath(mediaPath string) (string, string, error) {
+func (cfg bridgeConfig) validateStagedMediaPath(mediaPath string) (string, string, error) {
 	if mediaPath == "" || strings.TrimSpace(mediaPath) == "" || strings.ContainsRune(mediaPath, 0) {
 		return "", "", errMediaPathNotAllowed
 	}
@@ -232,7 +255,7 @@ func validateStagedMediaPath(mediaPath string) (string, string, error) {
 		}
 	}
 
-	stagingDir := resolveMediaStagingDir()
+	stagingDir := cfg.resolveMediaStagingDir()
 	absRoot, err := filepath.Abs(stagingDir)
 	if err != nil {
 		return "", "", errMediaPathNotAllowed
@@ -271,8 +294,8 @@ func validateStagedMediaPath(mediaPath string) (string, string, error) {
 
 // readStagedMediaFile validates mediaPath and reads it through os.OpenRoot so
 // symlink swaps cannot escape the allowed staging directory.
-func readStagedMediaFile(mediaPath string) ([]byte, string, error) {
-	realRoot, rel, err := validateStagedMediaPath(mediaPath)
+func (cfg bridgeConfig) readStagedMediaFile(mediaPath string) ([]byte, string, error) {
+	realRoot, rel, err := cfg.validateStagedMediaPath(mediaPath)
 	if err != nil {
 		return nil, "", err
 	}
@@ -406,25 +429,38 @@ func removePairingQR(dir string) error {
 // consumePairingQR handles pairing QR events, writing last-qr.txt with 0600
 // permissions on each "code" event and removing it on "success" or channel exit.
 func consumePairingQR(dir string, qrChan <-chan whatsmeow.QRChannelItem, onCode func(string), onErr func(string, error)) bool {
+	return consumePairingQRContext(context.Background(), dir, qrChan, onCode, onErr)
+}
+
+// consumePairingQRContext behaves like consumePairingQR and also exits
+// immediately (removing last-qr.txt) if ctx is cancelled while waiting.
+func consumePairingQRContext(ctx context.Context, dir string, qrChan <-chan whatsmeow.QRChannelItem, onCode func(string), onErr func(string, error)) bool {
 	defer func() {
 		if err := removePairingQR(dir); err != nil && onErr != nil {
 			onErr("remove", err)
 		}
 	}()
-	for evt := range qrChan {
-		if evt.Event == "code" {
-			if onCode != nil {
-				onCode(evt.Code)
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case evt, ok := <-qrChan:
+			if !ok {
+				return false
 			}
-			if err := writePairingQR(dir, evt.Code); err != nil && onErr != nil {
-				onErr("write", err)
+			if evt.Event == "code" {
+				if onCode != nil {
+					onCode(evt.Code)
+				}
+				if err := writePairingQR(dir, evt.Code); err != nil && onErr != nil {
+					onErr("write", err)
+				}
+			} else if evt.Event == "success" {
+				if err := removePairingQR(dir); err != nil && onErr != nil {
+					onErr("remove", err)
+				}
+				return true
 			}
-		} else if evt.Event == "success" {
-			if err := removePairingQR(dir); err != nil && onErr != nil {
-				onErr("remove", err)
-			}
-			return true
 		}
 	}
-	return false
 }

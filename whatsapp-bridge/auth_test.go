@@ -6,67 +6,48 @@ import (
 	"testing"
 )
 
-func allowUnauthenticatedForTest(t *testing.T) {
-	t.Helper()
-	origToken := bridgeToken
-	origWarn := bridgeTokenWarnOnly
-	origAllow := bridgeAllowUnauthenticated
-	bridgeToken = ""
-	bridgeTokenWarnOnly = false
-	bridgeAllowUnauthenticated = true
-	t.Cleanup(func() {
-		bridgeToken = origToken
-		bridgeTokenWarnOnly = origWarn
-		bridgeAllowUnauthenticated = origAllow
-	})
+func allowUnauthenticatedConfig(storeDir string) bridgeConfig {
+	return bridgeConfig{
+		StoreDir:             storeDir,
+		AllowUnauthenticated: true,
+	}
 }
 
 func TestRequireBridgeToken(t *testing.T) {
-	origToken := bridgeToken
-	origWarn := bridgeTokenWarnOnly
-	origAllow := bridgeAllowUnauthenticated
-	t.Cleanup(func() {
-		bridgeToken = origToken
-		bridgeTokenWarnOnly = origWarn
-		bridgeAllowUnauthenticated = origAllow
-	})
-
-	call := func(h, v string) int {
+	call := func(cfg bridgeConfig, h, v string) int {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/api/send", nil)
 		if h != "" {
 			req.Header.Set(h, v)
 		}
-		if requireBridgeToken(rec, req) {
+		if cfg.requireBridgeToken(rec, req) {
 			return 200
 		}
 		return rec.Code
 	}
 
 	// Empty token fails closed by default, even when warn mode is selected.
-	bridgeToken = ""
-	bridgeTokenWarnOnly = false
-	bridgeAllowUnauthenticated = false
-	if got := call("", ""); got != 401 {
+	cfg := bridgeConfig{}
+	if got := call(cfg, "", ""); got != 401 {
 		t.Fatalf("unset token should fail closed with 401, got %d", got)
 	}
-	if got := call("X-Bridge-Token", ""); got != 401 {
+	if got := call(cfg, "X-Bridge-Token", ""); got != 401 {
 		t.Fatalf("unset token with empty header should fail closed with 401, got %d", got)
 	}
-	bridgeTokenWarnOnly = true
-	if got := call("", ""); got != 401 {
+	cfg.TokenWarnOnly = true
+	if got := call(cfg, "", ""); got != 401 {
 		t.Fatalf("unset token with warn mode should still fail closed with 401, got %d", got)
 	}
 
 	// Explicit opt-out allows unauthenticated calls only when BRIDGE_TOKEN is empty.
-	bridgeTokenWarnOnly = false
-	bridgeAllowUnauthenticated = true
-	if got := call("", ""); got != 200 {
+	cfg.TokenWarnOnly = false
+	cfg.AllowUnauthenticated = true
+	if got := call(cfg, "", ""); got != 200 {
 		t.Fatalf("explicit BRIDGE_ALLOW_UNAUTHENTICATED opt-out should allow, got %d", got)
 	}
 
 	// Configured token always enforces even if opt-out flag is set.
-	bridgeToken = "s3cret-test"
+	cfg.Token = "s3cret-test"
 	cases := []struct {
 		h, v string
 		want int
@@ -78,15 +59,15 @@ func TestRequireBridgeToken(t *testing.T) {
 		{"X-Other", "s3cret-test", 401},
 	}
 	for _, c := range cases {
-		if got := call(c.h, c.v); got != c.want {
+		if got := call(cfg, c.h, c.v); got != c.want {
 			t.Errorf("%s=%q: got %d want %d", c.h, c.v, got, c.want)
 		}
 	}
 
 	// Warn mode allows unauthenticated calls only when explicitly selected with a configured token.
-	bridgeAllowUnauthenticated = false
-	bridgeTokenWarnOnly = true
-	if got := call("", ""); got != 200 {
+	cfg.AllowUnauthenticated = false
+	cfg.TokenWarnOnly = true
+	if got := call(cfg, "", ""); got != 200 {
 		t.Fatalf("warn mode with configured token should allow, got %d", got)
 	}
 }

@@ -58,13 +58,10 @@ func (f *fakeDownloadClient) Download(_ context.Context, _ whatsmeow.Downloadabl
 }
 
 func TestDownloadHandlerRefusesLockedChatAndAliases(t *testing.T) {
-	origStoreDir := storeDir
 	dir := t.TempDir()
-	storeDir = dir
-	t.Cleanup(func() { storeDir = origStoreDir })
-	allowUnauthenticatedForTest(t)
+	cfg := allowUnauthenticatedConfig(dir)
 
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(dir)
 	if err != nil {
 		t.Fatalf("NewMessageStore: %v", err)
 	}
@@ -132,7 +129,7 @@ func TestDownloadHandlerRefusesLockedChatAndAliases(t *testing.T) {
 		},
 		payload: []byte("synthetic-image-bytes"),
 	}
-	handler := newDownloadHandler(fake, store)
+	handler := newDownloadHandler(fake, store, cfg)
 
 	postDownload := func(msgID, chatJID string) *httptest.ResponseRecorder {
 		body, _ := json.Marshal(DownloadMediaRequest{MessageID: msgID, ChatJID: chatJID})
@@ -183,7 +180,8 @@ func TestDownloadHandlerRefusesLockedChatAndAliases(t *testing.T) {
 }
 
 func TestRefetchCaptionRefusesLockedChatAndAliases(t *testing.T) {
-	allowUnauthenticatedForTest(t)
+	cfg := allowUnauthenticatedConfig("")
+	captions := newCaptionWaiters()
 
 	unlockedJID := "15550100410@s.whatsapp.net"
 	lockedPN := "15550100411@s.whatsapp.net"
@@ -208,13 +206,13 @@ func TestRefetchCaptionRefusesLockedChatAndAliases(t *testing.T) {
 		},
 		onUnavailable: func(chat, sender types.JID, id string) error {
 			if id == "UNLOCKED_CAP_1" {
-				notifyLiveCaption(chat.String(), id, "recovered unlocked caption")
+				captions.notify(chat.String(), id, "recovered unlocked caption")
 			}
 			return nil
 		},
 	}
 
-	handler := newRefetchCaptionHandler(fake, store)
+	handler := newRefetchCaptionHandler(fake, store, cfg, captions)
 	reqBody := `{
 		"messages": [
 			{"chat_jid": "` + unlockedJID + `", "message_id": "UNLOCKED_CAP_1"},
@@ -266,12 +264,10 @@ func TestRefetchCaptionRefusesLockedChatAndAliases(t *testing.T) {
 }
 
 func TestSendHandlerAllowsLockedChat(t *testing.T) {
-	origStoreDir := storeDir
-	storeDir = t.TempDir()
-	t.Cleanup(func() { storeDir = origStoreDir })
-	allowUnauthenticatedForTest(t)
+	dir := t.TempDir()
+	cfg := allowUnauthenticatedConfig(dir)
 
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(dir)
 	if err != nil {
 		t.Fatalf("NewMessageStore: %v", err)
 	}
@@ -290,7 +286,7 @@ func TestSendHandlerAllowsLockedChat(t *testing.T) {
 			Timestamp: time.Unix(1700020000, 0).UTC(),
 		},
 	}
-	handler := newSendHandler(fc, store)
+	handler := newSendHandler(fc, store, cfg)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/send", bytes.NewBufferString(
 		`{"recipient":"`+lockedJID+`","message":"outbound to locked chat allowed"}`,
@@ -318,25 +314,18 @@ func (u *uploadCountingSendClient) Upload(ctx context.Context, plaintext []byte,
 }
 
 func TestSendHandlerMediaPathStagingConfinement(t *testing.T) {
-	origStoreDir := storeDir
-	origStaging := mediaStagingDirOverride
 	base := t.TempDir()
-	storeDir = filepath.Join(base, "store")
-	mediaStagingDirOverride = ""
-	t.Cleanup(func() {
-		storeDir = origStoreDir
-		mediaStagingDirOverride = origStaging
-	})
-	allowUnauthenticatedForTest(t)
+	storePath := filepath.Join(base, "store")
+	cfg := allowUnauthenticatedConfig(storePath)
 
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(storePath)
 	if err != nil {
 		t.Fatalf("NewMessageStore: %v", err)
 	}
 	defer store.Close()
 
 	// Create default staging directory plus an outside directory and secret file.
-	stagingDir := filepath.Join(storeDir, "staging")
+	stagingDir := filepath.Join(storePath, "staging")
 	subDir := filepath.Join(stagingDir, "nested")
 	outsideDir := filepath.Join(base, "outside")
 	for _, d := range []string{stagingDir, subDir, outsideDir} {
@@ -382,7 +371,7 @@ func TestSendHandlerMediaPathStagingConfinement(t *testing.T) {
 			},
 		},
 	}
-	handler := newSendHandler(uc, store)
+	handler := newSendHandler(uc, store, cfg)
 
 	postSend := func(mediaPath string) *httptest.ResponseRecorder {
 		body, _ := json.Marshal(SendMessageRequest{
@@ -402,7 +391,7 @@ func TestSendHandlerMediaPathStagingConfinement(t *testing.T) {
 	}{
 		{"outside existing file", outsideFile},
 		{"outside nonexistent file (no existence oracle)", filepath.Join(outsideDir, "does-not-exist.txt")},
-		{"store messages.db outside staging subdir", filepath.Join(storeDir, "messages.db")},
+		{"store messages.db outside staging subdir", filepath.Join(storePath, "messages.db")},
 		{"dot-dot escape from staging", stagingDir + "/../messages.db"},
 		{"dot-dot inside staging path", subDir + "/../nested/note.pdf"},
 		{"relative path", "note.pdf"},
@@ -448,7 +437,9 @@ func TestSendHandlerMediaPathStagingConfinement(t *testing.T) {
 	if err := os.WriteFile(customFile, []byte("custom staged"), 0644); err != nil {
 		t.Fatalf("write custom file: %v", err)
 	}
-	mediaStagingDirOverride = customStaging
+	customCfg := cfg
+	customCfg.MediaStagingDir = customStaging
+	handler = newSendHandler(uc, store, customCfg)
 
 	if rec := postSend(validFile); rec.Code != http.StatusForbidden {
 		t.Fatalf("old default staging file under override: status = %d, want 403", rec.Code)
@@ -523,13 +514,10 @@ func TestPairingQRPermissionsAndLifecycle(t *testing.T) {
 }
 
 func TestLockedGuardFailsClosedOnAliasLookupError(t *testing.T) {
-	origStoreDir := storeDir
 	dir := t.TempDir()
-	storeDir = dir
-	t.Cleanup(func() { storeDir = origStoreDir })
-	allowUnauthenticatedForTest(t)
+	cfg := allowUnauthenticatedConfig(dir)
 
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(dir)
 	if err != nil {
 		t.Fatalf("NewMessageStore: %v", err)
 	}
@@ -567,7 +555,7 @@ func TestLockedGuardFailsClosedOnAliasLookupError(t *testing.T) {
 		resolvePNErr: lookupErr,
 		payload:      []byte("bytes"),
 	}
-	dlHandler := newDownloadHandler(dlClient, store)
+	dlHandler := newDownloadHandler(dlClient, store, cfg)
 	for _, tc := range []struct {
 		id   string
 		chat string
@@ -603,7 +591,7 @@ func TestLockedGuardFailsClosedOnAliasLookupError(t *testing.T) {
 		lookupLIDErr: lookupErr,
 		resolvePNErr: lookupErr,
 	}
-	capHandler := newRefetchCaptionHandler(bfClient, store)
+	capHandler := newRefetchCaptionHandler(bfClient, store, cfg, newCaptionWaiters())
 	capRec := httptest.NewRecorder()
 	capReq := httptest.NewRequest(http.MethodPost, "/api/refetch-caption", strings.NewReader(
 		`{"messages":[{"chat_jid":"`+pnChat+`","message_id":"m1"},{"chat_jid":"`+lidChat+`","message_id":"m2"}]}`,
@@ -631,7 +619,7 @@ func TestLockedGuardFailsClosedOnAliasLookupError(t *testing.T) {
 	}
 
 	// 3. /api/backfill-vcard fails closed on alias lookup errors without sending peer messages.
-	bfHandler := newBackfillVCardHandler(bfClient, store, fastBackfillConfig(time.Unix(1700030100, 0).UTC()))
+	bfHandler := newBackfillVCardHandler(bfClient, store, fastBackfillConfig(time.Unix(1700030100, 0).UTC()), cfg)
 	bfRec := postBackfill(bfHandler, `{"targets":[{"chat_jid":"`+pnChat+`","message_id":"m1"},{"chat_jid":"`+lidChat+`","message_id":"m2"}]}`, nil)
 	if bfRec.Code != http.StatusOK {
 		t.Fatalf("/api/backfill-vcard code = %d, want 200", bfRec.Code)
@@ -651,12 +639,11 @@ func TestLockedGuardFailsClosedOnAliasLookupError(t *testing.T) {
 }
 
 func TestRefetchCaptionCorrelatesByCanonicalChatAndMessageID(t *testing.T) {
-	origStoreDir := storeDir
-	storeDir = t.TempDir()
-	t.Cleanup(func() { storeDir = origStoreDir })
-	allowUnauthenticatedForTest(t)
+	dir := t.TempDir()
+	cfg := allowUnauthenticatedConfig(dir)
+	captions := newCaptionWaiters()
 
-	store, err := NewMessageStore()
+	store, err := NewMessageStore(dir)
 	if err != nil {
 		t.Fatalf("NewMessageStore: %v", err)
 	}
@@ -694,17 +681,17 @@ func TestRefetchCaptionCorrelatesByCanonicalChatAndMessageID(t *testing.T) {
 		connected: true,
 		loggedIn:  true,
 		onUnavailable: func(_ types.JID, _ types.JID, id string) error {
-			notifyLiveCaption(lockedChat, id, "LOCKED_SECRET_CAPTION")
-			if ch, ok := liveCaptionWaits.Load(liveCaptionWaitKey{chatJID: unlockedGroup, messageID: id}); ok {
-				if len(ch.(chan string)) > 0 {
+			captions.notify(lockedChat, id, "LOCKED_SECRET_CAPTION")
+			if ch, ok := captions.load(liveCaptionWaitKey{chatJID: unlockedGroup, messageID: id}); ok {
+				if len(ch) > 0 {
 					wrongDelivered = true
 				}
 			}
-			notifyLiveCaption(unlockedGroup, id, "UNLOCKED_EXPECTED_CAPTION")
+			captions.notify(unlockedGroup, id, "UNLOCKED_EXPECTED_CAPTION")
 			return nil
 		},
 	}
-	handler := newRefetchCaptionHandler(client, store)
+	handler := newRefetchCaptionHandler(client, store, cfg, captions)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/refetch-caption", strings.NewReader(
 		`{"messages":[{"chat_jid":"`+unlockedGroup+`","message_id":"`+dupMsgID+`","sender":"15550100202"}]}`,
@@ -732,8 +719,8 @@ func TestRefetchCaptionCorrelatesByCanonicalChatAndMessageID(t *testing.T) {
 	if len(resp.Results) != 1 || resp.Results[0].Source != "live_proto" || resp.Results[0].Caption != "UNLOCKED_EXPECTED_CAPTION" {
 		t.Fatalf("unexpected refetch result: %+v", resp.Results)
 	}
-	if _, leaked := liveCaptionWaits.Load(liveCaptionWaitKey{chatJID: unlockedGroup, messageID: dupMsgID}); leaked {
-		t.Fatal("waiter key leaked in liveCaptionWaits")
+	if _, leaked := captions.load(liveCaptionWaitKey{chatJID: unlockedGroup, messageID: dupMsgID}); leaked {
+		t.Fatal("waiter key leaked in captionWaiters")
 	}
 
 	// 2. Unlocked @lid request correlates canonically with its resolved PN chat
@@ -747,17 +734,17 @@ func TestRefetchCaptionCorrelatesByCanonicalChatAndMessageID(t *testing.T) {
 			unlockedLID: types.NewJID("15550100460", types.DefaultUserServer),
 		},
 		onUnavailable: func(_ types.JID, _ types.JID, id string) error {
-			notifyLiveCaption(lockedChat, id, "LOCKED_SECRET_2")
-			if ch, ok := liveCaptionWaits.Load(liveCaptionWaitKey{chatJID: unlockedPN, messageID: id}); ok {
-				if len(ch.(chan string)) > 0 {
+			captions.notify(lockedChat, id, "LOCKED_SECRET_2")
+			if ch, ok := captions.load(liveCaptionWaitKey{chatJID: unlockedPN, messageID: id}); ok {
+				if len(ch) > 0 {
 					wrongDelivered = true
 				}
 			}
-			notifyLiveCaption("15550100460:3@s.whatsapp.net", id, "UNLOCKED_PN_CAPTION")
+			captions.notify("15550100460:3@s.whatsapp.net", id, "UNLOCKED_PN_CAPTION")
 			return nil
 		},
 	}
-	lidHandler := newRefetchCaptionHandler(lidClient, store)
+	lidHandler := newRefetchCaptionHandler(lidClient, store, cfg, captions)
 	lidRec := httptest.NewRecorder()
 	lidReq := httptest.NewRequest(http.MethodPost, "/api/refetch-caption", strings.NewReader(
 		`{"messages":[{"chat_jid":"`+unlockedLID+`","message_id":"`+lidMsgID+`","sender":"`+unlockedLID+`"}]}`,

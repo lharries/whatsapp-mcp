@@ -358,7 +358,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func newBackfillVCardHandler(client vcardBackfillClient, messageStore *MessageStore, cfg backfillVCardConfig) http.HandlerFunc {
+func newBackfillVCardHandler(client vcardBackfillClient, messageStore *MessageStore, cfg backfillVCardConfig, authCfg bridgeConfig) http.HandlerFunc {
 	if cfg.now == nil {
 		cfg.now = time.Now
 	}
@@ -371,7 +371,7 @@ func newBackfillVCardHandler(client vcardBackfillClient, messageStore *MessageSt
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !requireBridgeToken(w, r) {
+		if !authCfg.requireBridgeToken(w, r) {
 			return
 		}
 		if messageStore == nil || messageStore.db == nil {

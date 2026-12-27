@@ -19,17 +19,6 @@ func (f fakeStatusSource) IsLoggedIn() bool  { return f.loggedIn }
 func (f fakeStatusSource) LinkedJID() string { return f.linkedJID }
 
 func TestStatusHandlerIncludesCommit(t *testing.T) {
-	origCommit := buildCommit
-	origAccount := accountName
-	origExpected := expectedIdentity
-	accountName = ""
-	expectedIdentity = ""
-	t.Cleanup(func() {
-		buildCommit = origCommit
-		accountName = origAccount
-		expectedIdentity = origExpected
-	})
-
 	cases := []struct {
 		name       string
 		commitVal  string
@@ -42,11 +31,11 @@ func TestStatusHandlerIncludesCommit(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			buildCommit = tc.commitVal
+			cfg := bridgeConfig{Commit: tc.commitVal}
 			req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
 			rec := httptest.NewRecorder()
 
-			newStatusHandler(nil).ServeHTTP(rec, req)
+			newStatusHandler(nil, cfg).ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status code = %d, want %d", rec.Code, http.StatusOK)
@@ -82,13 +71,6 @@ func TestStatusHandlerIncludesCommit(t *testing.T) {
 }
 
 func TestStatusHandlerRedactsPhoneAndChecksExpectedIdentity(t *testing.T) {
-	origAccount := accountName
-	origExpected := expectedIdentity
-	t.Cleanup(func() {
-		accountName = origAccount
-		expectedIdentity = origExpected
-	})
-
 	linkedPhone := "15550100101"
 	otherPhone := "15550100202"
 
@@ -156,12 +138,14 @@ func TestStatusHandlerRedactsPhoneAndChecksExpectedIdentity(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			accountName = tc.account
-			expectedIdentity = tc.expected
+			cfg := bridgeConfig{
+				AccountName:      tc.account,
+				ExpectedIdentity: tc.expected,
+			}
 
 			req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
 			rec := httptest.NewRecorder()
-			newStatusHandlerWithSource(tc.src).ServeHTTP(rec, req)
+			newStatusHandlerWithSource(tc.src, cfg).ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status code = %d, want 200", rec.Code)

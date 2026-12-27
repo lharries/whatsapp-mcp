@@ -10,9 +10,7 @@ Here's an example of what you can do when it's connected to Claude.
 
 ![WhatsApp MCP](./example-use.png)
 
-> To get updates on this and other projects I work on [enter your email here](https://docs.google.com/forms/d/1rTF9wMBTN0vPfzWuQa2BjfGKdKIpTbyeKxhPMcEzgyI/preview)
-
-> *Caution:* as with many MCP servers, the WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). This means that project injection could lead to private data exfiltration.
+> *Caution:* as with many MCP servers, the WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). Prompt injection could lead to private data exfiltration.
 
 ## Installation
 
@@ -29,22 +27,31 @@ Here's an example of what you can do when it's connected to Claude.
 1. **Clone this repository**
 
    ```bash
-   git clone https://github.com/lharries/whatsapp-mcp.git
+   git clone https://github.com/binnybansal82/whatsapp-mcp.git
    cd whatsapp-mcp
    ```
 
 2. **Run the WhatsApp bridge**
 
-   Navigate to the whatsapp-bridge directory and run the Go application:
+   Navigate to `whatsapp-bridge` and run the Go package (requires CGO for `go-sqlite3`):
 
    ```bash
    cd whatsapp-bridge
-   go run main.go
+   CGO_ENABLED=1 BRIDGE_TOKEN="<your-token>" go run .
    ```
 
-   The first time you run it, you will be prompted to scan a QR code. Scan the QR code with your WhatsApp mobile app to authenticate.
+   Protected POST endpoints fail closed with `401` unless `BRIDGE_TOKEN` is configured (or `BRIDGE_ALLOW_UNAUTHENTICATED=1` is set for isolated local development).
 
-   After approximately 20 days, you will might need to re-authenticate.
+   The first time you run it, you will be prompted to scan a QR code with your WhatsApp mobile app to authenticate. After approximately 20 days, you may need to re-authenticate.
+
+   To build a repeatable binary or run checks from the repo root:
+
+   ```bash
+   make build
+   make vet
+   make test
+   make verify
+   ```
 
 3. **Connect to the MCP server**
 
@@ -99,7 +106,7 @@ If you're running this project on Windows, be aware that `go-sqlite3` requires *
    ```bash
    cd whatsapp-bridge
    go env -w CGO_ENABLED=1
-   go run main.go
+   go run .
    ```
 
 Without this setup, you'll likely run into errors like:
@@ -116,9 +123,8 @@ This application consists of two main components:
 
 ### Data Storage
 
-- All message history is stored in a SQLite database within the `whatsapp-bridge/store/` directory
-- The database maintains tables for chats and messages
-- Messages are indexed for efficient searching and retrieval
+- Message history is stored in `messages.db` and WhatsApp session state in `whatsapp.db` inside `WHATSAPP_STORE_DIR` (defaults to `whatsapp-bridge/store/`).
+- `messages.db` uses SQLite WAL mode with `chats` and `messages` tables (`PRIMARY KEY (id, chat_jid)` on `messages`).
 
 ## Usage
 
@@ -157,15 +163,7 @@ You can send various media types to your WhatsApp contacts:
 
 #### Media Downloading
 
-By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media and then returns the file path which can be then opened or passed to another tool.
-
-## Technical Details
-
-1. Claude sends requests to the Python MCP server
-2. The MCP server queries the Go bridge for WhatsApp data or directly to the SQLite database
-3. The Go accesses the WhatsApp API and keeps the SQLite database up to date
-4. Data flows back through the chain to Claude
-5. When sending messages, the request flows from Claude through the MCP server to the Go bridge and to WhatsApp
+By default, only media metadata is stored in the local database. Use `download_media` with `message_id` and `chat_jid` to download the file and get its local path.
 
 ## Troubleshooting
 
