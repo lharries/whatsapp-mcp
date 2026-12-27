@@ -30,7 +30,7 @@ func main() {
 	bg := newBGTracker(rootCtx)
 
 	// Set up logger
-	logger := waLog.Stdout("Client", "INFO", true)
+	logger := newRedactingLogger(waLog.Stdout("Client", "INFO", true))
 	logger.Infof("Starting WhatsApp client...")
 
 	if cfg.Offline {
@@ -64,7 +64,7 @@ func main() {
 	}
 
 	// Create database connection for storing session data
-	dbLog := waLog.Stdout("Database", "INFO", true)
+	dbLog := newRedactingLogger(waLog.Stdout("Database", "INFO", true))
 
 	container, err := openWhatsAppSessionStore(rootCtx, cfg.StoreDir, dbLog)
 	if err != nil {
@@ -140,13 +140,13 @@ func main() {
 					if err == nil {
 						resolvedJID = resolveToPN(client, parsedJID).String()
 					}
-					logger.Infof("Chat %s (resolved: %s) lock status changed to: %v", chatJID, resolvedJID, locked)
+					logger.Infof("Chat %s (resolved: %s) lock status changed to: %v", maskJID(chatJID), maskJID(resolvedJID), locked)
 					if err := messageStore.SetChatLocked(resolvedJID, locked); err != nil {
-						logger.Warnf("Failed to update lock status for %s: %v", resolvedJID, err)
+						logger.Warnf("Failed to update lock status for %s: %s", maskJID(resolvedJID), redactErr(err))
 					}
 					if resolvedJID != chatJID {
 						if err := messageStore.SetChatLocked(chatJID, locked); err != nil {
-							logger.Warnf("Failed to update lock status for %s: %v", chatJID, err)
+							logger.Warnf("Failed to update lock status for %s: %s", maskJID(chatJID), redactErr(err))
 						}
 					}
 				}

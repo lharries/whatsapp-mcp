@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
+	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
 func parseEnvBool(v string) bool {
@@ -117,6 +119,101 @@ func maskJID(s string) string {
 		user = "***"
 	}
 	return user + server
+}
+
+var (
+	rawJIDLogPattern            = regexp.MustCompile(`[0-9A-Za-z._:+-]+@(?:s\.whatsapp\.net|lid|g\.us)`)
+	rawFormattedPhoneLogPattern = regexp.MustCompile(`\+?(?:\(\d{1,4}\)|\d{1,4})(?:[\s()-]+\d{1,5}){2,5}`)
+	isoDateLogPattern           = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2})?$`)
+	rawPhoneLogPattern          = regexp.MustCompile(`\d+`)
+)
+
+func digitsOnly(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+// redactLogText masks any raw WhatsApp JIDs (@s.whatsapp.net, @lid, @g.us),
+// formatted phone numbers with separators (+, spaces, hyphens, parentheses),
+// and any contiguous 7-18 digit phone/ID runs (even when adjacent to
+// underscores or letters, such as in filenames) while preserving ISO dates and
+// already-masked JIDs (***123@...).
+func redactLogText(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := rawJIDLogPattern.ReplaceAllStringFunc(s, func(match string) string {
+		return maskJID(match)
+	})
+	out = rawFormattedPhoneLogPattern.ReplaceAllStringFunc(out, func(match string) string {
+		trimmed := strings.TrimSpace(match)
+		if isoDateLogPattern.MatchString(trimmed) {
+			return match
+		}
+		digits := digitsOnly(trimmed)
+		if len(digits) >= 7 && len(digits) <= 15 {
+			return maskJID(digits)
+		}
+		return match
+	})
+	out = rawPhoneLogPattern.ReplaceAllStringFunc(out, func(match string) string {
+		if len(match) >= 7 && len(match) <= 18 {
+			return maskJID(match)
+		}
+		return match
+	})
+	return out
+}
+
+// redactErr formats err with raw JIDs and phone digits masked for safe logging.
+func redactErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	return redactLogText(err.Error())
+}
+
+// redactingLogger wraps any waLog.Logger (including Sub loggers) so formatted
+// log output from bridge code and whatsmeow internals never emits raw JIDs or
+// raw phone digits.
+type redactingLogger struct {
+	inner waLog.Logger
+}
+
+func newRedactingLogger(inner waLog.Logger) waLog.Logger {
+	if inner == nil {
+		return waLog.Noop
+	}
+	if _, already := inner.(*redactingLogger); already {
+		return inner
+	}
+	return &redactingLogger{inner: inner}
+}
+
+func (l *redactingLogger) Errorf(msg string, args ...interface{}) {
+	l.inner.Errorf("%s", redactLogText(fmt.Sprintf(msg, args...)))
+}
+
+func (l *redactingLogger) Warnf(msg string, args ...interface{}) {
+	l.inner.Warnf("%s", redactLogText(fmt.Sprintf(msg, args...)))
+}
+
+func (l *redactingLogger) Infof(msg string, args ...interface{}) {
+	l.inner.Infof("%s", redactLogText(fmt.Sprintf(msg, args...)))
+}
+
+func (l *redactingLogger) Debugf(msg string, args ...interface{}) {
+	l.inner.Debugf("%s", redactLogText(fmt.Sprintf(msg, args...)))
+}
+
+func (l *redactingLogger) Sub(module string) waLog.Logger {
+	return &redactingLogger{inner: l.inner.Sub(module)}
 }
 
 var (

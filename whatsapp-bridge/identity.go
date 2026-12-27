@@ -72,7 +72,7 @@ func reconcileLidAlias(
 	if rawChat.Server == "lid" && resolvedChat.Server == "s.whatsapp.net" && rawChat.String() != pnJID {
 		if err := messageStore.MigrateLidJID(rawChat.String(), pnJID); err != nil {
 			if logger != nil {
-				logger.Warnf("Failed to reconcile @lid alias %s -> %s: %v", maskJID(rawChat.String()), maskJID(pnJID), err)
+				logger.Warnf("Failed to reconcile @lid alias %s -> %s: %s", maskJID(rawChat.String()), maskJID(pnJID), redactErr(err))
 			}
 			return err
 		}
@@ -82,7 +82,7 @@ func reconcileLidAlias(
 		if lid, ok := lookupLID(resolvedChat); ok && !lid.IsEmpty() && lid.Server == "lid" {
 			if err := messageStore.MigrateLidJID(lid.String(), pnJID); err != nil {
 				if logger != nil {
-					logger.Warnf("Failed to reconcile @lid alias %s -> %s: %v", maskJID(lid.String()), maskJID(pnJID), err)
+					logger.Warnf("Failed to reconcile @lid alias %s -> %s: %s", maskJID(lid.String()), maskJID(pnJID), redactErr(err))
 				}
 				return err
 			}
@@ -134,7 +134,7 @@ func GetChatNameWithContext(ctx context.Context, client *whatsmeow.Client, messa
 	err := messageStore.db.QueryRowContext(ctx, "SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
 	if err == nil && existingName != "" {
 		// Chat exists with a name, use that
-		logger.Infof("Using existing chat name for %s: %s", chatJID, existingName)
+		logger.Infof("Using existing chat name for %s: %s", maskJID(chatJID), redactLogText(existingName))
 		return existingName
 	}
 
@@ -143,7 +143,7 @@ func GetChatNameWithContext(ctx context.Context, client *whatsmeow.Client, messa
 
 	if jid.Server == "g.us" {
 		// This is a group chat
-		logger.Infof("Getting name for group: %s", chatJID)
+		logger.Infof("Getting name for group: %s", maskJID(chatJID))
 
 		// Use conversation data if provided (from history sync)
 		if conversation != nil {
@@ -190,10 +190,10 @@ func GetChatNameWithContext(ctx context.Context, client *whatsmeow.Client, messa
 			}
 		}
 
-		logger.Infof("Using group name: %s", name)
+		logger.Infof("Using group name: %s", redactLogText(name))
 	} else {
 		// This is an individual contact
-		logger.Infof("Getting name for contact: %s", chatJID)
+		logger.Infof("Getting name for contact: %s", maskJID(chatJID))
 
 		// Just use contact info (full name)
 		if client != nil && client.Store != nil && client.Store.Contacts != nil && ctx.Err() == nil {
@@ -212,7 +212,7 @@ func GetChatNameWithContext(ctx context.Context, client *whatsmeow.Client, messa
 			}
 		}
 
-		logger.Infof("Using contact name: %s", name)
+		logger.Infof("Using contact name: %s", redactLogText(name))
 	}
 
 	return name
@@ -254,7 +254,7 @@ func syncContactNames(ctx context.Context, client *whatsmeow.Client, messageStor
 		chatJID := jid.String()
 		err := messageStore.UpdateChatName(chatJID, name)
 		if err != nil {
-			logger.Warnf("Failed to update name for %s: %v", chatJID, err)
+			logger.Warnf("Failed to update name for %s: %s", maskJID(chatJID), redactErr(err))
 		} else {
 			updated++
 		}
@@ -307,7 +307,7 @@ func migrateLidJIDs(ctx context.Context, client *whatsmeow.Client, messageStore 
 		}
 		parsedJID, err := types.ParseJID(lidJID)
 		if err != nil {
-			logger.Warnf("Failed to parse @lid JID %s: %v", lidJID, err)
+			logger.Warnf("Failed to parse @lid JID %s: %s", maskJID(lidJID), redactErr(err))
 			continue
 		}
 
@@ -316,15 +316,15 @@ func migrateLidJIDs(ctx context.Context, client *whatsmeow.Client, messageStore 
 			if ctx.Err() != nil {
 				return
 			}
-			logger.Warnf("Could not resolve @lid JID %s, skipping", lidJID)
+			logger.Warnf("Could not resolve @lid JID %s, skipping", maskJID(lidJID))
 			continue
 		}
 
 		pnJID := pn.String()
-		logger.Infof("Migrating @lid JID %s -> %s", lidJID, pnJID)
+		logger.Infof("Migrating @lid JID %s -> %s", maskJID(lidJID), maskJID(pnJID))
 
 		if err := messageStore.MigrateLidJID(lidJID, pnJID); err != nil {
-			logger.Warnf("Failed to migrate @lid JID %s -> %s: %v", maskJID(lidJID), maskJID(pnJID), err)
+			logger.Warnf("Failed to migrate @lid JID %s -> %s: %s", maskJID(lidJID), maskJID(pnJID), redactErr(err))
 			continue
 		}
 

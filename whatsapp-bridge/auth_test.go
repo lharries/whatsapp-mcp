@@ -73,7 +73,7 @@ func TestRequireBridgeToken(t *testing.T) {
 }
 
 func TestMaskJID(t *testing.T) {
-	if got := maskJID("6512345678@s.whatsapp.net"); got != "***678@s.whatsapp.net" {
+	if got := maskJID("15550105678@s.whatsapp.net"); got != "***678@s.whatsapp.net" {
 		t.Fatalf("got %q", got)
 	}
 	if got := maskJID("12"); got != "***" {

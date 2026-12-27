@@ -82,6 +82,10 @@ REQUIRED_GO_TESTS = frozenset({
     "TestSendHandlerSurvivesCallerDisconnect",
     "TestSendHandlerCancelsOnForcedShutdown",
     "TestDownloadHandlerCancelsOnForcedShutdown",
+    "TestHTTPRoutesDeclareAndEnforceLockedChatPolicy",
+    "TestSyntheticJIDsDoNotCollideWithRealOrDefaultJIDs",
+    "TestLoggedErrorsRedactRawJIDsAndPhoneDigits",
+    "TestLogStatementsUseMaskJIDForJIDVariables",
 })
 
 
@@ -214,6 +218,18 @@ def _seed_synthetic_data(db_path: str, store_dir: str) -> dict[str, str]:
         "locked_sentinel": "LOCKED_SECRET_SENTINEL_7741",
         "vcard_content": "[Contact] Alice Example | Tel: +1 555-010-0101 | Email: alice@example.com",
     }
+
+    # Fail closed if any seeded synthetic JID collides with production default JIDs.
+    import padel as padel_mod
+    default_groups = set(padel_mod.DEFAULT_PADEL_MATCH_GROUPS)
+    for key, val in seed.items():
+        if key.endswith("_jid") or key.endswith("_group"):
+            if val in default_groups:
+                raise RuntimeError(f"Synthetic seed {key}={val!r} collides with DEFAULT_PADEL_MATCH_GROUPS")
+            if val.endswith("@s.whatsapp.net") and not val.startswith("155501"):
+                raise RuntimeError(f"Synthetic seed {key}={val!r} must use reserved 155501 prefix")
+            if val.endswith("@g.us") and not val.startswith("12036300000000"):
+                raise RuntimeError(f"Synthetic seed {key}={val!r} must use reserved 12036300000000 prefix")
 
     def padel_post(venue: str, code: str) -> str:
         return (

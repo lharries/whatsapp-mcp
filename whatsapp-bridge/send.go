@@ -325,7 +325,7 @@ func sendWhatsAppMessageWithClient(ctx context.Context, sc sendClient, messageSt
 	}
 
 	if err := recordSentMessage(sc, messageStore, recipientJID, sendResp, msg); err != nil {
-		fmt.Printf("Warning: sent message id=%s to=%s but failed to record locally: %v\n", sendResp.ID, maskJID(recipient), err)
+		fmt.Printf("Warning: sent message id=%s to=%s but failed to record locally: %s\n", sendResp.ID, maskJID(recipient), redactErr(err))
 		return true, fmt.Sprintf("Message sent to %s (warning: failed to persist locally)", recipient)
 	}
 

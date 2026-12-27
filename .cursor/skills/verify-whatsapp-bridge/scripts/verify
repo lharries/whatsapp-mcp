@@ -48,10 +48,10 @@ EXIT_STATUS=0
 cleanup() {
   local rc=$?
   if [ -n "$BRIDGE_PID" ]; then
-    local needed_kill=0 exited_early=0 wait_rc=0
+    local needed_kill=0 exited_early=0 wait_rc=0 i
     if kill -0 "$BRIDGE_PID" 2>/dev/null; then
       kill -TERM "$BRIDGE_PID" 2>/dev/null || true
-      for _ in $(seq 1 70); do kill -0 "$BRIDGE_PID" 2>/dev/null || break; sleep 0.1; done
+      for ((i = 0; i < 70; i++)); do kill -0 "$BRIDGE_PID" 2>/dev/null || break; sleep 0.1; done
       if kill -0 "$BRIDGE_PID" 2>/dev/null; then needed_kill=1; kill -KILL "$BRIDGE_PID" 2>/dev/null || true; sleep 0.1; fi
     else
       exited_early=1
@@ -112,7 +112,7 @@ chmod 600 "$SYNTHETIC_BRIDGE_ENV"
 BRIDGE_PID=$!
 
 LISTEN_URL=""
-for _ in $(seq 1 100); do
+for ((i = 0; i < 100; i++)); do
   if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
     echo "ERROR: whatsapp-bridge exited early during startup:" >&2; cat "$BRIDGE_LOG" >&2 || true; exit 1
   fi

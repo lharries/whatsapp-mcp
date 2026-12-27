@@ -153,7 +153,7 @@ func downloadMediaWithClient(ctx context.Context, client downloadClient, message
 
 	// Create directory for the chat if it doesn't exist
 	if err := os.MkdirAll(chatDir, 0755); err != nil {
-		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
+		return false, "", "", "", fmt.Errorf("failed to create chat directory: %s", redactErr(err))
 	}
 
 	// Sanitize filename so path separators cannot escape chatDir
@@ -167,7 +167,7 @@ func downloadMediaWithClient(ctx context.Context, client downloadClient, message
 	// Get absolute path
 	absPath, err := filepath.Abs(localPath)
 	if err != nil {
-		return false, "", "", "", fmt.Errorf("failed to get absolute path: %v", err)
+		return false, "", "", "", fmt.Errorf("failed to get absolute path: %s", redactErr(err))
 	}
 
 	// Check if file already exists
@@ -220,15 +220,15 @@ func downloadMediaWithClient(ctx context.Context, client downloadClient, message
 	// Download the media using whatsmeow client
 	mediaData, err := client.Download(ctx, downloader)
 	if err != nil {
-		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
+		return false, "", "", "", fmt.Errorf("failed to download media: %s", redactErr(err))
 	}
 
 	// Save the downloaded media to file
 	if err := os.WriteFile(localPath, mediaData, 0644); err != nil {
-		return false, "", "", "", fmt.Errorf("failed to save media file: %v", err)
+		return false, "", "", "", fmt.Errorf("failed to save media file: %s", redactErr(err))
 	}
 
-	fmt.Printf("Successfully downloaded %s media to %s (%d bytes)\n", mediaType, absPath, len(mediaData))
+	fmt.Printf("Successfully downloaded %s media for %s (%s, %d bytes)\n", mediaType, maskJID(chatJID), redactLogText(filepath.Base(filename)), len(mediaData))
 	return true, mediaType, filename, absPath, nil
 }
 

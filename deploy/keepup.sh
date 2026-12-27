@@ -17,11 +17,12 @@ logged_in() { echo "$1" | grep -q '"ok":true' && echo "$1" | grep -q '"logged_in
 # True if a whatsapp-client already has WHATSAPP_PORT=N (covers QR-wait before Listen)
 has_port_proc() {
   local port="$1" p
-  for p in $(pgrep -f 'whatsapp-client' 2>/dev/null); do
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
     if ps eww -p "$p" 2>/dev/null | tr ' ' '\n' | grep -qx "WHATSAPP_PORT=$port"; then
       return 0
     fi
-  done
+  done < <(pgrep -f 'whatsapp-client' 2>/dev/null)
   return 1
 }
 
@@ -84,5 +85,9 @@ fi
 # External heartbeat: ping only when both pipes are logged in. URL file is secret; never log it.
 HB="${WHATSAPP_HEARTBEAT_FILE:-$HOME/.config/whatsapp-heartbeat/ping-url}"
 if [ -f "$HB" ] && curl -s -m 5 http://127.0.0.1:8080/api/status | grep -q '"logged_in":true' && curl -s -m 5 http://127.0.0.1:8081/api/status | grep -q '"logged_in":true'; then
-  curl -fsS -m 10 --retry 3 -o /dev/null "$(cat "$HB")" >/dev/null 2>&1 && echo ok > /tmp/wa-heartbeat.last || echo fail > /tmp/wa-heartbeat.last
+  if curl -fsS -m 10 --retry 3 -o /dev/null "$(cat "$HB")" >/dev/null 2>&1; then
+    echo ok > /tmp/wa-heartbeat.last
+  else
+    echo fail > /tmp/wa-heartbeat.last
+  fi
 fi

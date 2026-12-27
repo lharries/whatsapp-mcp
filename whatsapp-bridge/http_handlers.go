@@ -439,7 +439,7 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 				}
 				histMsg := client.BuildHistorySyncRequest(msgInfo, 50)
 				if _, err := client.SendPeerMessage(r.Context(), histMsg); err != nil {
-					fmt.Printf("Fallback history request failed for %s: %v\n", maskJID(chatStr), err)
+					fmt.Printf("Fallback history request failed for %s: %s\n", maskJID(chatStr), redactErr(err))
 				} else {
 					fmt.Printf("Requested on-demand history for %s to recover captions\n", maskJID(chatStr))
 				}
@@ -498,6 +498,58 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 	}
 }
 
+type lockedChatPolicy string
+
+const (
+	lockedChatPolicyBlock     lockedChatPolicy = "block"
+	lockedChatPolicyException lockedChatPolicy = "exception"
+)
+
+type restRoute struct {
+	pattern          string
+	lockedChatPolicy lockedChatPolicy
+	policyReason     string
+	handler          http.HandlerFunc
+}
+
+// restRoutesWithContext is the single registry of HTTP routes exposed by the
+// bridge REST API. Every route must declare its lockedChatPolicy so new
+// endpoints cannot silently skip locked-chat protection.
+func restRoutesWithContext(shutdownCtx context.Context, client *whatsmeow.Client, messageStore *MessageStore, cfg bridgeConfig, captions *captionWaiters) []restRoute {
+	return []restRoute{
+		{
+			pattern:          "/api/send",
+			lockedChatPolicy: lockedChatPolicyException,
+			policyReason:     "outbound sends to locked chats are explicitly allowed",
+			handler:          newSendHandlerWithContext(shutdownCtx, whatsmeowSendClient{client: client}, messageStore, cfg),
+		},
+		{
+			pattern:          "/api/download",
+			lockedChatPolicy: lockedChatPolicyBlock,
+			policyReason:     "refuses media download for locked chats and @lid aliases",
+			handler:          newDownloadHandler(whatsmeowDownloadClient{client: client}, messageStore, cfg),
+		},
+		{
+			pattern:          "/api/status",
+			lockedChatPolicy: lockedChatPolicyException,
+			policyReason:     "liveness and session status only; reads no chat or message data",
+			handler:          newStatusHandler(client, cfg),
+		},
+		{
+			pattern:          "/api/refetch-caption",
+			lockedChatPolicy: lockedChatPolicyBlock,
+			policyReason:     "refuses caption refetch for locked chats and @lid aliases",
+			handler:          newRefetchCaptionHandler(whatsmeowBackfillClient{client: client}, messageStore, cfg, captions),
+		},
+		{
+			pattern:          "/api/backfill-vcard",
+			lockedChatPolicy: lockedChatPolicyBlock,
+			policyReason:     "refuses vCard backfill for locked chats and @lid aliases",
+			handler:          newBackfillVCardHandler(whatsmeowBackfillClient{client: client}, messageStore, defaultBackfillVCardConfig(), cfg),
+		},
+	}
+}
+
 // newRESTMux builds the HTTP handler mux for the bridge REST API.
 func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, cfg bridgeConfig, captions *captionWaiters) *http.ServeMux {
 	return newRESTMuxWithContext(context.Background(), client, messageStore, cfg, captions)
@@ -505,30 +557,9 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, cfg bridge
 
 func newRESTMuxWithContext(shutdownCtx context.Context, client *whatsmeow.Client, messageStore *MessageStore, cfg bridgeConfig, captions *captionWaiters) *http.ServeMux {
 	mux := http.NewServeMux()
-
-	// Handler for sending messages
-	mux.HandleFunc("/api/send", newSendHandlerWithContext(shutdownCtx, whatsmeowSendClient{client: client}, messageStore, cfg))
-
-	// Handler for downloading media
-	mux.HandleFunc("/api/download", newDownloadHandler(whatsmeowDownloadClient{client: client}, messageStore, cfg))
-
-	// Handler for lightweight liveness/session status — used by CoS watchdog
-	mux.HandleFunc("/api/status", newStatusHandler(client, cfg))
-
-	// Ask the linked primary phone for the original message proto (caption),
-	// then return ImageMessage/VideoMessage/DocumentMessage.GetCaption().
-	// This sends a peer-data request to Binny's own device only — it does not
-	// send a chat message to the contact.
-	mux.HandleFunc("/api/refetch-caption", newRefetchCaptionHandler(whatsmeowBackfillClient{client: client}, messageStore, cfg, captions))
-
-	// Backfill previously dropped or name-only WhatsApp contact cards.
-	mux.HandleFunc("/api/backfill-vcard", newBackfillVCardHandler(
-		whatsmeowBackfillClient{client: client},
-		messageStore,
-		defaultBackfillVCardConfig(),
-		cfg,
-	))
-
+	for _, rt := range restRoutesWithContext(shutdownCtx, client, messageStore, cfg, captions) {
+		mux.HandleFunc(rt.pattern, rt.handler)
+	}
 	return mux
 }
 

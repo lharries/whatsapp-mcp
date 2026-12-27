@@ -89,31 +89,31 @@ func TestExtractMediaInfoUnwrapsDocumentWithCaption(t *testing.T) {
 
 func TestResolveHistorySender(t *testing.T) {
 	lookup := func(jid types.JID) (types.JID, bool) {
-		if jid.User == "36919723425905" {
-			return types.NewJID("919986944415", types.DefaultUserServer), true
+		if jid.User == "99990000000905" {
+			return types.NewJID("15550104415", types.DefaultUserServer), true
 		}
 		return types.EmptyJID, false
 	}
 
 	// Falls back to WebMessageInfo.Participant when Key.Participant is empty (mapped LID)
-	if got := resolveHistorySender(false, "", "36919723425905@lid", "120363401146721328", "6597123912", lookup); got != "919986944415" {
-		t.Fatalf("mapped fallback lid: got %q, want %q", got, "919986944415")
+	if got := resolveHistorySender(false, "", "99990000000905@lid", "120363000000001328", "15550103912", lookup); got != "15550104415" {
+		t.Fatalf("mapped fallback lid: got %q, want %q", got, "15550104415")
 	}
 	// Unmapped LID strips @lid suffix
-	if got := resolveHistorySender(false, "", "99999999999999@lid", "120363401146721328", "6597123912", lookup); got != "99999999999999" {
+	if got := resolveHistorySender(false, "", "99999999999999@lid", "120363000000001328", "15550103912", lookup); got != "99999999999999" {
 		t.Fatalf("unmapped lid: got %q, want %q", got, "99999999999999")
 	}
 	// PN JID with device strips @s.whatsapp.net and device
-	if got := resolveHistorySender(false, "919986944415:12@s.whatsapp.net", "other@lid", "120363401146721328", "6597123912", lookup); got != "919986944415" {
-		t.Fatalf("pn key participant: got %q, want %q", got, "919986944415")
+	if got := resolveHistorySender(false, "15550104415:12@s.whatsapp.net", "other@lid", "120363000000001328", "15550103912", lookup); got != "15550104415" {
+		t.Fatalf("pn key participant: got %q, want %q", got, "15550104415")
 	}
 	// isFromMe uses self user
-	if got := resolveHistorySender(true, "36919723425905@lid", "36919723425905@lid", "120363401146721328", "6597123912", lookup); got != "6597123912" {
-		t.Fatalf("from me: got %q, want %q", got, "6597123912")
+	if got := resolveHistorySender(true, "99990000000905@lid", "99990000000905@lid", "120363000000001328", "15550103912", lookup); got != "15550103912" {
+		t.Fatalf("from me: got %q, want %q", got, "15550103912")
 	}
 	// Neither participant set falls back to chatUser
-	if got := resolveHistorySender(false, "", "", "120363401146721328", "6597123912", lookup); got != "120363401146721328" {
-		t.Fatalf("empty participants: got %q, want %q", got, "120363401146721328")
+	if got := resolveHistorySender(false, "", "", "120363000000001328", "15550103912", lookup); got != "120363000000001328" {
+		t.Fatalf("empty participants: got %q, want %q", got, "120363000000001328")
 	}
 }
 
@@ -132,7 +132,7 @@ func TestStoreMessageConflictUpdatesGroupPrefixSender(t *testing.T) {
 			media_key BLOB, file_sha256 BLOB, file_enc_sha256 BLOB, file_length INTEGER,
 			PRIMARY KEY (id, chat_jid)
 		);
-		INSERT INTO chats (jid, name) VALUES ('120363401146721328@g.us', 'Group');
+		INSERT INTO chats (jid, name) VALUES ('120363000000001328@g.us', 'Group');
 	`)
 	if err != nil {
 		t.Fatalf("init schema: %v", err)
@@ -142,15 +142,15 @@ func TestStoreMessageConflictUpdatesGroupPrefixSender(t *testing.T) {
 	ts := time.Unix(1700000000, 0)
 
 	// Initial insert with bad group-prefix sender and blank content
-	if err := store.StoreMessage("m1", "120363401146721328@g.us", "120363401146721328", "", ts, false, "document", "a.pdf", "", nil, nil, nil, 0); err != nil {
+	if err := store.StoreMessage("m1", "120363000000001328@g.us", "120363000000001328", "", ts, false, "document", "a.pdf", "", nil, nil, nil, 0); err != nil {
 		t.Fatalf("insert 1: %v", err)
 	}
 	// Conflict with real sender and content replaces both
-	if err := store.StoreMessage("m1", "120363401146721328@g.us", "36919723425905", "caption", ts, false, "document", "a.pdf", "", nil, nil, nil, 0); err != nil {
+	if err := store.StoreMessage("m1", "120363000000001328@g.us", "99990000000905", "caption", ts, false, "document", "a.pdf", "", nil, nil, nil, 0); err != nil {
 		t.Fatalf("insert 2: %v", err)
 	}
 	// Later conflict with bad group-prefix sender must NOT overwrite real sender
-	if err := store.StoreMessage("m1", "120363401146721328@g.us", "120363401146721328", "other", ts, false, "document", "a.pdf", "", nil, nil, nil, 0); err != nil {
+	if err := store.StoreMessage("m1", "120363000000001328@g.us", "120363000000001328", "other", ts, false, "document", "a.pdf", "", nil, nil, nil, 0); err != nil {
 		t.Fatalf("insert 3: %v", err)
 	}
 
@@ -158,74 +158,74 @@ func TestStoreMessageConflictUpdatesGroupPrefixSender(t *testing.T) {
 	if err := db.QueryRow("SELECT sender, content FROM messages WHERE id='m1'").Scan(&sender, &content); err != nil {
 		t.Fatalf("query: %v", err)
 	}
-	if sender != "36919723425905" || content != "caption" {
-		t.Fatalf("got sender=%q content=%q, want sender=%q content=%q", sender, content, "36919723425905", "caption")
+	if sender != "99990000000905" || content != "caption" {
+		t.Fatalf("got sender=%q content=%q, want sender=%q content=%q", sender, content, "99990000000905", "caption")
 	}
 }
 
 func TestResolveLiveSender(t *testing.T) {
 	lookup := func(lid types.JID) (types.JID, bool) {
 		if lid.User == "11111111111111" {
-			return types.JID{User: "919900000001", Server: "s.whatsapp.net"}, true
+			return types.JID{User: "15550100011", Server: "s.whatsapp.net"}, true
 		}
 		return types.JID{}, false
 	}
 	ownLID := types.JID{User: "22222222222222", Server: "lid"}
 	mappedLID := types.JID{User: "11111111111111", Server: "lid"}
 	unmappedLID := types.JID{User: "99999999999999", Server: "lid"}
-	pnSender := types.JID{User: "919900000002", Server: "s.whatsapp.net"}
-	pnAlt := types.JID{User: "919900000003", Server: "s.whatsapp.net"}
-	dmChatPN := types.JID{User: "919900000004", Server: "s.whatsapp.net"}
+	pnSender := types.JID{User: "15550100012", Server: "s.whatsapp.net"}
+	pnAlt := types.JID{User: "15550100013", Server: "s.whatsapp.net"}
+	dmChatPN := types.JID{User: "15550100014", Server: "s.whatsapp.net"}
 	groupChat := types.JID{User: "120363000000000001", Server: "g.us"}
 	newsletterSender := types.JID{User: "120363000000000099", Server: "newsletter"}
 
 	// 1. isFromMe with own LID -> selfUser
-	if got := resolveLiveSender(true, false, ownLID, types.JID{}, dmChatPN, "919611077833", lookup); got != "919611077833" {
-		t.Fatalf("isFromMe with selfUser: got %q, want %q", got, "919611077833")
+	if got := resolveLiveSender(true, false, ownLID, types.JID{}, dmChatPN, "15550107833", lookup); got != "15550107833" {
+		t.Fatalf("isFromMe with selfUser: got %q, want %q", got, "15550107833")
 	}
 	// 2. isFromMe with empty selfUser and LID -> lookupPN / senderAlt (not chat)
-	if got := resolveLiveSender(true, false, mappedLID, types.JID{}, dmChatPN, "", lookup); got != "919900000001" {
-		t.Fatalf("isFromMe empty selfUser lookupPN: got %q, want %q", got, "919900000001")
+	if got := resolveLiveSender(true, false, mappedLID, types.JID{}, dmChatPN, "", lookup); got != "15550100011" {
+		t.Fatalf("isFromMe empty selfUser lookupPN: got %q, want %q", got, "15550100011")
 	}
-	if got := resolveLiveSender(true, false, unmappedLID, pnAlt, dmChatPN, "", lookup); got != "919900000003" {
-		t.Fatalf("isFromMe empty selfUser senderAlt: got %q, want %q", got, "919900000003")
+	if got := resolveLiveSender(true, false, unmappedLID, pnAlt, dmChatPN, "", lookup); got != "15550100013" {
+		t.Fatalf("isFromMe empty selfUser senderAlt: got %q, want %q", got, "15550100013")
 	}
 	if got := resolveLiveSender(true, false, unmappedLID, types.JID{}, dmChatPN, "", lookup); got != "99999999999999" {
 		t.Fatalf("isFromMe empty selfUser unresolved should not use chat: got %q, want %q", got, "99999999999999")
 	}
 	// 3. 1:1 PN sender -> PN
-	if got := resolveLiveSender(false, false, pnSender, types.JID{}, dmChatPN, "919611077833", lookup); got != "919900000002" {
-		t.Fatalf("1:1 PN sender: got %q, want %q", got, "919900000002")
+	if got := resolveLiveSender(false, false, pnSender, types.JID{}, dmChatPN, "15550107833", lookup); got != "15550100012" {
+		t.Fatalf("1:1 PN sender: got %q, want %q", got, "15550100012")
 	}
 	// 4. 1:1 LID sender resolved via lookupPN -> PN
-	if got := resolveLiveSender(false, false, mappedLID, types.JID{}, dmChatPN, "919611077833", lookup); got != "919900000001" {
-		t.Fatalf("1:1 LID lookupPN: got %q, want %q", got, "919900000001")
+	if got := resolveLiveSender(false, false, mappedLID, types.JID{}, dmChatPN, "15550107833", lookup); got != "15550100011" {
+		t.Fatalf("1:1 LID lookupPN: got %q, want %q", got, "15550100011")
 	}
 	// 5. 1:1 LID sender unresolved by lookupPN, senderAlt is PN -> senderAlt.User
-	if got := resolveLiveSender(false, false, unmappedLID, pnAlt, dmChatPN, "919611077833", lookup); got != "919900000003" {
-		t.Fatalf("1:1 LID senderAlt: got %q, want %q", got, "919900000003")
+	if got := resolveLiveSender(false, false, unmappedLID, pnAlt, dmChatPN, "15550107833", lookup); got != "15550100013" {
+		t.Fatalf("1:1 LID senderAlt: got %q, want %q", got, "15550100013")
 	}
 	// 6. 1:1 LID sender unresolved by both, with resolved PN chat -> chat.User
-	if got := resolveLiveSender(false, false, unmappedLID, types.JID{}, dmChatPN, "919611077833", lookup); got != "919900000004" {
-		t.Fatalf("1:1 LID chat fallback: got %q, want %q", got, "919900000004")
+	if got := resolveLiveSender(false, false, unmappedLID, types.JID{}, dmChatPN, "15550107833", lookup); got != "15550100014" {
+		t.Fatalf("1:1 LID chat fallback: got %q, want %q", got, "15550100014")
 	}
 	// 7. Group LID sender resolved via lookupPN -> PN
-	if got := resolveLiveSender(false, true, mappedLID, types.JID{}, groupChat, "919611077833", lookup); got != "919900000001" {
-		t.Fatalf("group LID lookupPN: got %q, want %q", got, "919900000001")
+	if got := resolveLiveSender(false, true, mappedLID, types.JID{}, groupChat, "15550107833", lookup); got != "15550100011" {
+		t.Fatalf("group LID lookupPN: got %q, want %q", got, "15550100011")
 	}
 	// 8. Group LID sender unresolved by lookupPN, senderAlt is PN -> senderAlt.User
-	if got := resolveLiveSender(false, true, unmappedLID, pnAlt, groupChat, "919611077833", lookup); got != "919900000003" {
-		t.Fatalf("group LID senderAlt: got %q, want %q", got, "919900000003")
+	if got := resolveLiveSender(false, true, unmappedLID, pnAlt, groupChat, "15550107833", lookup); got != "15550100013" {
+		t.Fatalf("group LID senderAlt: got %q, want %q", got, "15550100013")
 	}
 	// 9. Group LID sender unresolved by both -> raw LID (does NOT substitute group JID)
-	if got := resolveLiveSender(false, true, unmappedLID, types.JID{}, groupChat, "919611077833", lookup); got != "99999999999999" {
+	if got := resolveLiveSender(false, true, unmappedLID, types.JID{}, groupChat, "15550107833", lookup); got != "99999999999999" {
 		t.Fatalf("group LID unresolved: got %q, want %q", got, "99999999999999")
 	}
 	// 10. Empty / newsletter sender -> preserved cleanly
-	if got := resolveLiveSender(false, false, types.JID{}, types.JID{}, dmChatPN, "919611077833", lookup); got != "" {
+	if got := resolveLiveSender(false, false, types.JID{}, types.JID{}, dmChatPN, "15550107833", lookup); got != "" {
 		t.Fatalf("empty sender: got %q, want empty", got)
 	}
-	if got := resolveLiveSender(false, false, newsletterSender, types.JID{}, newsletterSender, "919611077833", lookup); got != "120363000000000099" {
+	if got := resolveLiveSender(false, false, newsletterSender, types.JID{}, newsletterSender, "15550107833", lookup); got != "120363000000000099" {
 		t.Fatalf("newsletter sender: got %q, want %q", got, "120363000000000099")
 	}
 }
