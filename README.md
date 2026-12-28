@@ -1,5 +1,9 @@
 # WhatsApp MCP Server
 
+Lets an AI assistant such as Claude search your WhatsApp messages and contacts, and send messages and files for you.
+
+> **About this fork.** The original is [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp) by Luke Harries. This fork updates the `whatsmeow` library to fix the "405 client outdated" error, and updates the calls that the new version broke.
+
 This is a Model Context Protocol (MCP) server for WhatsApp.
 
 With this you can search and read your personal Whatsapp messages (including images, videos, documents, and audio messages), search your contacts and send messages to either individuals or groups. You can also send media files including images, videos, documents, and audio messages.
@@ -10,9 +14,7 @@ Here's an example of what you can do when it's connected to Claude.
 
 ![WhatsApp MCP](./example-use.png)
 
-> To get updates on this and other projects I work on [enter your email here](https://docs.google.com/forms/d/1rTF9wMBTN0vPfzWuQa2BjfGKdKIpTbyeKxhPMcEzgyI/preview)
-
-> *Caution:* as with many MCP servers, the WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). This means that project injection could lead to private data exfiltration.
+> *Caution:* as with many MCP servers, the WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). This means that prompt injection could lead to private data exfiltration.
 
 ## Installation
 
@@ -29,7 +31,7 @@ Here's an example of what you can do when it's connected to Claude.
 1. **Clone this repository**
 
    ```bash
-   git clone https://github.com/lharries/whatsapp-mcp.git
+   git clone https://github.com/kasig005/whatsapp-mcp.git
    cd whatsapp-mcp
    ```
 
@@ -44,7 +46,7 @@ Here's an example of what you can do when it's connected to Claude.
 
    The first time you run it, you will be prompted to scan a QR code. Scan the QR code with your WhatsApp mobile app to authenticate.
 
-   After approximately 20 days, you will might need to re-authenticate.
+   After approximately 20 days, you might need to re-authenticate.
 
 3. **Connect to the MCP server**
 
