@@ -10,7 +10,7 @@ publish.workspace = true
 
 [dependencies]
 # Pinned to the commit of the v0.9.0 tag.
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "8574c261646cdfce780f0bb8a67dd592291852d2" }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "36fbb7fd69a232de45d25e55e58e4724fbbdd1c9" }
 bytes = "1.12.1"
 http-body-util = "0.1.5"
 hyper = { version = "1.12.0", features = ["server", "http1"] }
