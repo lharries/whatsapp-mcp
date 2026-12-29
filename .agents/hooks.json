@@ -1,0 +1,16 @@
+{
+  "whatsapp-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool",
+        "hooks": [
+          {
+            "command": "python3 ./whatsapp_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

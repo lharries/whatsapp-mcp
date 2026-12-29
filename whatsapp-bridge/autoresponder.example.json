@@ -1,0 +1,29 @@
+{
+  "enabled": false,
+  "agent": "agy",
+  "agent_bin": "",
+  "agent_args": [],
+  "model": "",
+  "timeout_seconds": 90,
+  "workdir": "..",
+  "prompt_file": "prompt.example.md",
+  "prompt_template": "",
+  "context_files": [
+    "../AGENTS.md"
+  ],
+  "knowledge_dirs": [],
+  "max_context_file_bytes": 16384,
+  "allowed_chats": [
+    "5511999999999@s.whatsapp.net",
+    "120363000000000000@g.us"
+  ],
+  "collective_mentions": [
+    "@todos",
+    "@all",
+    "@everyone"
+  ],
+  "debounce_seconds": 5,
+  "group_cooldown_seconds": 60,
+  "typing_seconds": 1.5,
+  "chat_overrides": {}
+}
