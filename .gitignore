@@ -24,3 +24,4 @@ spike/
 
 # Plugin eval results (claude plugin eval)
 plugin/evals/results/
+.vscode/settings.json
