@@ -328,14 +328,15 @@ type SendMessageResponse struct {
 
 // SendMessageRequest represents the request body for the send message API
 type SendMessageRequest struct {
-	Recipient string `json:"recipient"`
-	Message   string `json:"message"`
-	MediaPath string   `json:"media_path,omitempty"`
-	Mentions  []string `json:"mentions,omitempty"`
+	Recipient     string   `json:"recipient"`
+	Message       string   `json:"message"`
+	MediaPath     string   `json:"media_path,omitempty"`
+	Mentions      []string `json:"mentions,omitempty"`
+	TypingSeconds float64  `json:"typing_seconds,omitempty"`
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, mentions []string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, mentions []string, typingDelay time.Duration) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -500,10 +501,26 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		}
 	}
 
+	// Envia presença breve opcional ("digitando...") antes de enviar a mensagem
+	if typingDelay > 0 {
+		presenceMedia := types.ChatPresenceMediaText
+		if msg.AudioMessage != nil {
+			presenceMedia = types.ChatPresenceMediaAudio
+		}
+		if presErr := client.SendChatPresence(context.Background(), recipientJID, types.ChatPresenceComposing, presenceMedia); presErr != nil {
+			fmt.Printf("Aviso: falha ao enviar presença composing para %s: %v\n", recipient, presErr)
+		} else {
+			time.Sleep(typingDelay)
+		}
+	}
+
 	// Send message
 	_, err = client.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
+		if typingDelay > 0 {
+			_ = client.SendChatPresence(context.Background(), recipientJID, types.ChatPresencePaused, types.ChatPresenceMediaText)
+		}
 		return false, fmt.Sprintf("Error sending message: %v", err)
 	}
 
@@ -821,7 +838,7 @@ func extractDirectPathFromURL(url string) string {
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, autoResponder *AutoResponder, port int) {
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -850,8 +867,19 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
+		var typingDelay time.Duration
+		if req.TypingSeconds > 0 {
+			seconds := req.TypingSeconds
+			if seconds > 10 {
+				seconds = 10
+			}
+			typingDelay = time.Duration(seconds * float64(time.Second))
+		} else if autoResponder != nil {
+			typingDelay = autoResponder.TypingDelayFor(req.Recipient)
+		}
+
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.Mentions)
+		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.Mentions, typingDelay)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -1070,7 +1098,7 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	startRESTServer(client, messageStore, autoResponder, 8080)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)

@@ -92,6 +92,7 @@ Você também pode apontar para outro caminho definindo a variável de ambiente 
 | `collective_mentions` | `[]string` | `["@todos","@all","@everyone"]` | Tokens no texto que acionam resposta em grupos permitidos. |
 | `debounce_seconds` | `int` | `5` | Janela para agrupar mensagens seguidas no mesmo chat antes de responder. |
 | `group_cooldown_seconds` | `int` | `60` | Intervalo mínimo entre respostas automáticas no mesmo grupo. |
+| `typing_seconds` | `float` | `0` | Duração opcional (em segundos, máx. `10`) para enviar status *"digitando..."* (`SendChatPresence`) antes de enviar a resposta automática. |
 | `chat_overrides` | `object` | `{}` | Sobrescreve `prompt_file`, `prompt_template`, `context_files` e `knowledge_dirs` por JID. |
 
 ### Exemplos de configuração de agente

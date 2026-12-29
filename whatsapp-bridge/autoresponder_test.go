@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/types"
@@ -146,5 +147,24 @@ func TestRenderPromptWithContextAndOverride(t *testing.T) {
 	wantDir := filepath.Join(tmpDir, "kb")
 	if len(dirs) != 1 || dirs[0] != wantDir {
 		t.Fatalf("knowledgeDirs got %v, want [%s]", dirs, wantDir)
+	}
+}
+
+func TestTypingDelayFor(t *testing.T) {
+	r := &AutoResponder{
+		cfg: AutoResponderConfig{TypingSeconds: 1.5},
+		inFlight: map[string]bool{
+			"5561992393717@s.whatsapp.net": true,
+		},
+	}
+
+	if d := r.TypingDelayFor("5561992393717"); d != 1500*time.Millisecond {
+		t.Fatalf("esperava 1.5s para número normalizado, obteve %v", d)
+	}
+	if d := r.TypingDelayFor("5561992393717:12@s.whatsapp.net"); d != 1500*time.Millisecond {
+		t.Fatalf("esperava 1.5s para JID com device, obteve %v", d)
+	}
+	if d := r.TypingDelayFor("5511999999999@s.whatsapp.net"); d != 0 {
+		t.Fatalf("esperava 0 para chat fora de inFlight, obteve %v", d)
 	}
 }

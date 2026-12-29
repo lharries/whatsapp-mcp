@@ -59,6 +59,7 @@ type AutoResponderConfig struct {
 	CollectiveMentions   []string                `json:"collective_mentions,omitempty"`
 	DebounceSeconds      int                     `json:"debounce_seconds"`
 	GroupCooldownSeconds int                     `json:"group_cooldown_seconds"`
+	TypingSeconds        float64                 `json:"typing_seconds,omitempty"`
 	ChatOverrides        map[string]ChatOverride `json:"chat_overrides,omitempty"`
 }
 
@@ -652,4 +653,37 @@ func (r *AutoResponder) invokeAgent(chatJID, messageID, sender, reason string, i
 	}
 
 	r.logger.Infof("AutoResponder: resposta concluída para %s", chatJID)
+}
+
+// TypingDelayFor retorna o tempo de presença "digitando..." caso o chat esteja com resposta automática em andamento.
+func (r *AutoResponder) TypingDelayFor(recipient string) time.Duration {
+	if r == nil || r.cfg.TypingSeconds <= 0 {
+		return 0
+	}
+
+	recipient = strings.TrimSpace(recipient)
+	if recipient == "" {
+		return 0
+	}
+
+	canonical := recipient
+	if !strings.Contains(recipient, "@") {
+		canonical = recipient + "@" + types.DefaultUserServer
+	} else if parsed, err := types.ParseJID(recipient); err == nil {
+		canonical = parsed.ToNonAD().String()
+	}
+
+	r.mu.Lock()
+	active := r.inFlight[canonical]
+	r.mu.Unlock()
+
+	if !active {
+		return 0
+	}
+
+	seconds := r.cfg.TypingSeconds
+	if seconds > 10 {
+		seconds = 10
+	}
+	return time.Duration(seconds * float64(time.Second))
 }

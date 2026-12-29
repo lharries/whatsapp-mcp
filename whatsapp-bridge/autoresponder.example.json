@@ -24,5 +24,6 @@
   ],
   "debounce_seconds": 5,
   "group_cooldown_seconds": 60,
+  "typing_seconds": 1.5,
   "chat_overrides": {}
 }
