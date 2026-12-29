@@ -1,0 +1,154 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev-main, "fix/**", "feat/**", "ci/**", "docs/**", "test/**", "perf/**", "refactor/**"]
+  pull_request:
+    branches: [main, dev-main]
+  workflow_dispatch: # "Run workflow" button on the Actions tab
+
+# Read only: no job here writes to the repository (#159).
+permissions:
+  contents: read
+
+jobs:
+  # Rust workspace (docs/archive/rust-1.0/plan.md, phase 2). Every release platform
+  # builds, lints and tests here; the toolchain comes from rust-toolchain.toml.
+  rust:
+    name: Rust (${{ matrix.name }})
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && matrix.bitrise || matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # bitrise: the Bitrise Build Hub pool to run on; pull requests from
+          # forks keep GitHub's runner (os).
+          - { name: Linux x86_64, os: ubuntu-latest, bitrise: bitrise-runner-linux-2 }
+          - { name: Linux arm64, os: ubuntu-24.04-arm }
+          # macOS arm64 runs in its own workflow (macos-arm64.yml). macOS
+          # x86_64 is cross-compiled on Bitrise's Apple silicon.
+          - { name: macOS x86_64, os: macos-15-intel, bitrise: bitrise-runner-macos-pool-2, target: x86_64-apple-darwin }
+          - { name: Windows x86_64, os: windows-latest }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      # Bitrise's machines may lack rustup. Its Macs are Apple silicon: macOS
+      # x86_64 is cross-compiled there, and its tests and binary run under Rosetta.
+      - name: Install rustup if missing
+        if: runner.os != 'Windows'
+        run: |
+          command -v rustup >/dev/null || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          }
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - name: Build for macOS x86_64, and run under Rosetta
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          rustup target add x86_64-apple-darwin
+          arch -x86_64 /usr/bin/true || { echo "::error::Rosetta is missing: x86_64 code cannot run here"; exit 1; }
+          echo "CARGO_BUILD_TARGET=x86_64-apple-darwin" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all --check
+
+      # So the voice-note conversion test runs instead of skipping. Optional:
+      # if apt is slow or broken, the test skips rather than the job hanging
+      # (it once waited the full 30 minutes).
+      - name: Install ffmpeg
+        if: matrix.os == 'ubuntu-latest'
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Run the binary
+        run: target/${CARGO_BUILD_TARGET:-.}/release/whatsapp-mcp --version
+
+      # log_output: syslog on Linux: serve's startup lines must reach the
+      # local syslog (/dev/log, journald on the runner), tagged whatsapp-mcp.
+      - name: Syslog on Linux
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          store=$(mktemp -d)
+          since=$(date '+%Y-%m-%d %H:%M:%S')
+          WHATSAPP_LOG_OUTPUT=syslog WHATSAPP_BRIDGE_TOKEN=$(head -c 32 /dev/urandom | base64) \
+            target/release/whatsapp-mcp serve --store "$store" </dev/null || true
+          sleep 2
+          sudo journalctl --since "$since" -t whatsapp-mcp --no-pager | tee syslog.txt
+          grep -q 'serve: whatsapp-mcp ' syslog.txt
+          grep -q 'serve:   log_output: syslog' syslog.txt
+
+  rust-deny:
+    name: Rust dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Runs on the runner, not in the cargo-deny container, so it uses the
+      # toolchain pinned in rust-toolchain.toml.
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        with:
+          tool: cargo-deny
+
+      # Vulnerabilities (RustSec), licenses, duplicate crates and sources;
+      # see deny.toml.
+      - name: Check dependencies
+        run: cargo deny --locked check
+
+  parity:
+    name: Parity harness
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: parity
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+
+      - name: Check formatting
+        run: uv run --locked ruff format --check --diff
+
+      - name: Lint
+        run: uv run --locked ruff check --output-format=github
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build the MCP server
+        run: cargo build --locked --package whatsapp-mcp
+
+      # Runs the MCP server against the test data and compares every result
+      # with the golden files (see parity/README.md).
+      - name: Compare with golden files
+        run: uv run --locked python run.py

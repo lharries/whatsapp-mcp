@@ -1,0 +1,31 @@
+[package]
+name = "whatsapp-mcp-logging"
+description = "Timestamped log lines for serve and bridge, to stderr, stdout, a file or syslog."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+jiff = "1.1.1"
+env_filter = "2.0.0"
+log = { version = "0.4.35", features = ["std"] }
+serde_json = "1.0.157"
+whatsapp-mcp-config.workspace = true
+
+# macOS keeps syslog lines only through its own logging API; without the
+# default `logger` feature, so no second `log` implementation.
+[target.'cfg(target_os = "macos")'.dependencies]
+oslog = { version = "0.2.0", default-features = false }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+serde_json = "1.0.157"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+oslog = { version = "0.2.0", default-features = false }

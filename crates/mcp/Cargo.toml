@@ -1,0 +1,25 @@
+[package]
+name = "whatsapp-mcp-server"
+description = "The MCP tools, served over stdio."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+getrandom = "0.4.3"
+log = "0.4.35"
+regex = "1.13.1"
+rmcp = { version = "3.9.0", default-features = false, features = ["server", "transport-io"] }
+serde = "1.0.230"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt", "macros", "io-std", "time"] }
+ureq = { version = "3.5.1", default-features = false, features = ["json"] }
+whatsapp-mcp-config.workspace = true
+whatsapp-mcp-store.workspace = true
+
+[lints]
+workspace = true

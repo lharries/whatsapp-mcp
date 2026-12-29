@@ -1,0 +1,54 @@
+name: macOS arm64
+
+# The Rust checks on macOS arm64, apart from the main CI workflow. They run on
+# Bitrise Build Hub, as GitHub is often short of macOS runners; pull requests
+# from forks keep GitHub's runner (os), so outside code never runs on the
+# Bitrise machines. There, a job that gets no runner is cancelled after 15
+# minutes in the queue, which shows as a red run of its own, without failing
+# CI. macOS x86_64, Linux and Windows are checked in ci.yml and must pass.
+
+on:
+  push:
+    branches: [main, dev-main, "fix/**", "feat/**", "ci/**", "docs/**", "test/**", "perf/**", "refactor/**"]
+  pull_request:
+    branches: [main, dev-main]
+  workflow_dispatch:
+
+# Read only: no job here writes to the repository (#159).
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (macOS arm64)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'bitrise-runner-macos-pool-2' || 'macos-15' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # Bitrise's Macs are Apple silicon and may lack rustup. macOS x86_64
+      # is cross-compiled there, and its tests and binary run under Rosetta.
+      - name: Install rustup if missing
+        if: runner.os == 'macOS'
+        run: |
+          command -v rustup >/dev/null || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          }
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Run the binary
+        run: target/release/whatsapp-mcp --version

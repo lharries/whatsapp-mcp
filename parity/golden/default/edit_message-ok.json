@@ -1,0 +1,35 @@
+{
+  "args": {
+    "chat_jid": "31600000001@s.whatsapp.net",
+    "message_id": "3EB0A0000000000000000005",
+    "new_message": "Looks great, thanks!"
+  },
+  "bridge_requests": [
+    {
+      "content_type": "application/json",
+      "json": {
+        "chat_jid": "31600000001@s.whatsapp.net",
+        "message": "Looks great, thanks!",
+        "message_id": "3EB0A0000000000000000005"
+      },
+      "method": "POST",
+      "path": "/api/edit",
+      "token": "ok"
+    }
+  ],
+  "result": {
+    "content": [
+      {
+        "text": "{\n  \"success\": true,\n  \"message\": \"Message edited\"\n}",
+        "type": "text"
+      }
+    ],
+    "isError": false,
+    "resultType": "complete",
+    "structuredContent": {
+      "message": "Message edited",
+      "success": true
+    }
+  },
+  "tool": "edit_message"
+}

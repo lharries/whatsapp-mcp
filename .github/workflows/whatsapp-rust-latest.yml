@@ -1,0 +1,78 @@
+name: Latest whatsapp-rust
+
+# Builds and tests against the latest upstream whatsapp-rust instead of the
+# commit pinned in crates/bridge/Cargo.toml, so a bump that needs work shows
+# early (#83). On failure it opens an issue, or comments on the open one.
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+  workflow_dispatch:
+
+# The build runs code from upstream HEAD that nobody reviewed: it gets a
+# read-only token, no stored credentials and no cache writes. Only the
+# report job, which runs none of that code, may write issues (#160).
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Rust (Linux x86_64, latest whatsapp-rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      commit: ${{ steps.bump.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: false
+
+      # Dropping the rev follows the default branch; updating whatsapp-rust
+      # moves every crate from that repository with it.
+      - name: Use the latest whatsapp-rust
+        id: bump
+        run: |
+          sed -i 's|whatsapp-rust", rev = "[0-9a-f]*"|whatsapp-rust"|' crates/bridge/Cargo.toml
+          grep -q 'whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust" }' crates/bridge/Cargo.toml
+          cargo update -p whatsapp-rust
+          commit=$(grep -m1 -o 'oxidezap/whatsapp-rust#[0-9a-f]*' Cargo.lock | cut -d'#' -f2)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+  report:
+    name: Report a failure
+    needs: build
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Build fails against the latest whatsapp-rust"
+          body="The scheduled build against the latest whatsapp-rust (\`${COMMIT:-unknown}\`) failed: $RUN_URL"
+          number=$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body" --label "Tests and dependencies"
+          fi

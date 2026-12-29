@@ -1,0 +1,23 @@
+{
+  "args": {
+    "chat_jid": "31600000001@s.whatsapp.net",
+    "message_id": "3EB0A0000000000000000005",
+    "new_message": ""
+  },
+  "bridge_requests": [],
+  "result": {
+    "content": [
+      {
+        "text": "{\n  \"success\": false,\n  \"message\": \"New message text must be provided\"\n}",
+        "type": "text"
+      }
+    ],
+    "isError": false,
+    "resultType": "complete",
+    "structuredContent": {
+      "message": "New message text must be provided",
+      "success": false
+    }
+  },
+  "tool": "edit_message"
+}

@@ -1,0 +1,26 @@
+[package]
+name = "whatsapp-mcp"
+description = "WhatsApp MCP server and bridge in one binary."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+whatsapp-mcp-store.workspace = true
+whatsapp-mcp-bridge.workspace = true
+whatsapp-mcp-server.workspace = true
+clap = { version = "4.6.7", features = ["derive"] }
+whatsapp-mcp-config.workspace = true
+whatsapp-mcp-logging.workspace = true
+log = "0.4.35"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net"] }

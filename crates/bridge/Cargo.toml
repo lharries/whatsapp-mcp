@@ -1,0 +1,38 @@
+[package]
+name = "whatsapp-mcp-bridge"
+description = "The WhatsApp connection, message storage and the local bridge API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Pinned to the commit of the v0.9.0 tag.
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "36fbb7fd69a232de45d25e55e58e4724fbbdd1c9" }
+bytes = "1.12.1"
+http-body-util = "0.1.5"
+hyper = { version = "1.12.0", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "net", "macros", "time", "signal", "sync", "fs"] }
+whatsapp-mcp-config.workspace = true
+whatsapp-mcp-store.workspace = true
+jiff = "1.1.1"
+qrcode = { version = "0.14", default-features = false }
+log = "0.4.35"
+mime_guess = "2.0.5"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# To build history sync payloads in tests, as WhatsApp sends them: a
+# protobuf (encoded through whatsapp-rust's prelude) compressed with zlib,
+# which is already in the tree through whatsapp-rust.
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+tempfile = "3.27.0"
+# test-util: the paused clock, so tests of the time limits do not wait.
+tokio = { version = "1.54.1", features = ["rt", "macros", "net", "io-util", "test-util"] }

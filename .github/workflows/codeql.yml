@@ -1,0 +1,96 @@
+name: CodeQL
+
+# Code scanning, in place of GitHub's default setup, so that one rule can be
+# scoped: hard-coded keys, tokens and nonces are fine in tests, and nowhere
+# else. The analysis runs without write access; its results go through
+# filter-sarif, which drops only rust/hard-coded-cryptographic-value in test
+# files (crates/*/tests/ and *_tests.rs), and then a separate job uploads them.
+# A test with such a value belongs in one of those files, not in an inline
+# test module of a shipped file: there, the rule still raises an alert.
+
+on:
+  push:
+    branches: [main, dev-main]
+  pull_request:
+    branches: [main, dev-main]
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, python, rust]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}
+          output: sarif
+          upload: never
+
+      # Kept next to the filtered file, to see what the filter dropped.
+      - name: Keep the unfiltered results
+        run: cp sarif/${{ matrix.language }}.sarif sarif/${{ matrix.language }}.unfiltered.sarif
+
+      - name: Allow hard-coded secrets in test files only
+        uses: advanced-security/filter-sarif@2da736ff05ef065cb2894ac6892e47b5eac2c3c0 # v1.1
+        with:
+          patterns: |
+            -crates/*/tests/**:rust/hard-coded-cryptographic-value
+            -**/*_tests.rs:rust/hard-coded-cryptographic-value
+          input: sarif/${{ matrix.language }}.sarif
+          output: sarif/${{ matrix.language }}.sarif
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sarif-${{ matrix.language }}
+          path: sarif/${{ matrix.language }}*.sarif
+          retention-days: 7
+
+  upload:
+    name: Upload (${{ matrix.language }})
+    needs: analyze
+    # A pull request from another repository gets no token that can write
+    # security events. (This repository is itself a fork, so head.repo.fork
+    # does not tell.)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, python, rust]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: sarif-${{ matrix.language }}
+          path: sarif
+
+      - uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: sarif/${{ matrix.language }}.sarif
+          category: /language:${{ matrix.language }}

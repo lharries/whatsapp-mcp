@@ -1,0 +1,18 @@
+{
+  "args": {
+    "after": "2026-11-01",
+    "period": "month"
+  },
+  "bridge_requests": [],
+  "result": {
+    "content": [
+      {
+        "text": "period must be hour, day or week, not month",
+        "type": "text"
+      }
+    ],
+    "isError": true,
+    "resultType": "complete"
+  },
+  "tool": "get_activity_report"
+}

@@ -1,3 +1,27 @@
 *.db
 claude_desktop_config.json
 whatsapp.log
+
+# Local secrets and WhatsApp data: session keys, message history, media
+.env
+whatsapp-bridge/store/
+
+# Local backups
+*.bak-*
+*.orig
+
+# Rust build output
+/target/
+
+# Python leftovers (the parity harness runs Python; the old server left these)
+__pycache__/
+*.pyc
+.venv/
+
+# The phase 1 test program, removed from git; a local copy may still hold
+# a test account's WhatsApp session.
+spike/
+
+# Plugin eval results (claude plugin eval)
+plugin/evals/results/
+.vscode/settings.json

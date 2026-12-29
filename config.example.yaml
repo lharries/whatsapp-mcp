@@ -1,0 +1,86 @@
+# Configuration for whatsapp-mcp: the WhatsApp bridge and the MCP server.
+#
+# Copy this file to ~/.config/whatsapp-mcp/config.yaml (or set WHATSAPP_MCP_CONFIG
+# to its path) and make it readable by you only, because it holds the token:
+#
+#   mkdir -p ~/.config/whatsapp-mcp
+#   cp config.example.yaml ~/.config/whatsapp-mcp/config.yaml
+#   chmod 600 ~/.config/whatsapp-mcp/config.yaml
+#
+# Every setting is optional except bridge_token. An environment variable that
+# is set (named above each setting) takes precedence over the file. Unknown
+# settings stop both programs, so a typo cannot go unnoticed.
+
+# Shared secret between the bridge and the MCP server, at least 32 characters.
+# Generate one with:  head -c 32 /dev/urandom | base64
+# WHATSAPP_BRIDGE_TOKEN
+# The bridge refuses to start while it is empty.
+bridge_token: ""
+
+# Where the bridge's local API listens; serve reaches it there too. Only
+# addresses on this computer: IP:PORT (such as 127.0.0.1:8090), localhost:PORT,
+# or a port alone. Leave empty for 127.0.0.1:8080. Restart the bridge (or run
+# service install again) after changing it.
+# WHATSAPP_BRIDGE_ADDRESS
+bridge_address:
+
+# The store folder: your messages (messages.db), the WhatsApp session
+# (session.db) and downloaded media. Used by bridge, serve, link and service
+# install, so --store can be left out. Absolute, or starting with ~/.
+# Leave empty for the default: ~/.local/share/whatsapp-mcp/store
+# ($XDG_DATA_HOME/whatsapp-mcp/store when that is set; on Windows
+# %LOCALAPPDATA%\whatsapp-mcp\store).
+# WHATSAPP_STORE_DIR
+store_dir: ~/.local/share/whatsapp-mcp/store
+
+# The only folder files can be sent from. Leave empty to disable sending files.
+# WHATSAPP_MEDIA_DIR
+media_dir: /Users/me/whatsapp-outbox
+
+# Chats the bridge may send messages and reactions to; anything else is
+# refused. Phone numbers with country code (+, spaces and dashes are fine) or
+# JIDs, including groups (list_chats shows them). Leave empty for no limit.
+# WHATSAPP_SEND_ALLOWLIST
+send_allowlist:
+  # - 31612345678              # a person
+  # - "+31 6 8765 4321"        # quotes are optional
+  # - 120363000000000000@g.us  # a group
+
+# Let the model send: the MCP server offers the tools that send messages and
+# reactions, and the bridge sends them. Off by default, so nothing is sent.
+# Turn it on only if you accept that a message someone sends you can try to
+# make the model send for them (prompt injection). yes / no.
+# Replaces read_only (WHATSAPP_MCP_READ_ONLY), which still works until 2.0.
+# WHATSAPP_FULL_CONTROL
+full_control: no
+
+# Write message content (text, senders, file names) to the bridge's logs, for
+# debugging. yes / no.
+# WHATSAPP_LOG_CONTENT
+log_content: no
+
+# Also send each security alert (a message with the <message_content> tag, or
+# a send the bridge refused) as a WhatsApp message to your own number. The
+# alert is always logged, with "security:" in front. Works with full_control
+# off: it only sends to you. yes / no.
+# WHATSAPP_ALERT_TO_SELF
+alert_to_self: no
+
+# Link a new bridge with a pairing code for this phone number instead of a QR
+# code. Only used when the bridge is not linked yet.
+# WHATSAPP_PAIR_PHONE
+pair_phone:
+
+# Where the whatsapp-mcp programs (serve and bridge) write their log lines:
+# stderr, stdout (not for serve), syslog (not on Windows), or a file path,
+# absolute or starting with ~/.
+# WHATSAPP_LOG_OUTPUT
+log_output: stderr
+
+# text, or json for one JSON object per line.
+# WHATSAPP_LOG_FORMAT
+log_format: text
+
+# error, warn, info or debug. The WhatsApp library's own lines start at warn.
+# WHATSAPP_LOG_LEVEL
+log_level: info
