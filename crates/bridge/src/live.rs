@@ -9,8 +9,8 @@ use whatsapp_mcp_store::ensure_private_dir;
 use whatsapp_rust::download::{ClientDownloadError, DownloadLimits, DownloadParams, MediaType};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::{
-    EditRequest, GroupError, GroupMetadata, IqError, MediaRetryResult, MediaReuploadRequest,
-    MessageId, MessageRef, SendRequest as WaSendRequest, UploadOptions,
+    EditRequest, GroupError, GroupMetadata, IqError, MediaKey, MediaRetryResult,
+    MediaReuploadRequest, MessageId, MessageRef, SendRequest as WaSendRequest, UploadOptions,
 };
 
 use crate::api::{Backend, Downloaded, GroupInfo, GroupMember, SendRequest, allowed_media_path};
@@ -172,12 +172,12 @@ impl Live {
         let uploaded = Uploaded {
             url: upload.url,
             direct_path: upload.direct_path,
-            media_key: upload.media_key.to_vec(),
-            file_sha256: upload.file_sha256.to_vec(),
-            file_enc_sha256: upload.file_enc_sha256.to_vec(),
+            media_key: upload.media_key.as_bytes().to_vec(),
+            file_sha256: upload.file_sha256.as_bytes().to_vec(),
+            file_enc_sha256: upload.file_enc_sha256.as_bytes().to_vec(),
             file_length: upload.file_length,
             media_key_timestamp: upload.media_key_timestamp,
-            streaming_sidecar: upload.streaming_sidecar,
+            streaming_sidecar: upload.streaming_sidecar.map(|s| s.into_vec()),
         };
         let file_name = path
             .file_name()
@@ -514,16 +514,18 @@ impl Live {
             .map(|s| library_jid(&s))
             .transpose()
             .map_err(|e| format!("invalid sender: {e}"))?;
-        let media_key: &[u8; 32] = media_key
-            .try_into()
-            .map_err(|_| "the stored media key is not 32 bytes")?;
+        let media_key =
+            MediaKey::try_from(media_key).map_err(|_| "the stored media key is not 32 bytes")?;
         let id = MessageId::new(message_id).map_err(|e| e.to_string())?;
         let target = MessageRef::new(&chat, id, sender.as_ref(), sender.is_none())
             .map_err(|e| e.to_string())?;
         let result = self
             .client
             .media_reupload()
-            .request(&MediaReuploadRequest { target, media_key })
+            .request(&MediaReuploadRequest {
+                target,
+                media_key: &media_key,
+            })
             .await
             .map_err(|e| format!("failed to request media retry: {e}"))?;
         match result {

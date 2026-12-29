@@ -8,8 +8,8 @@ use std::sync::Mutex;
 
 use whatsapp_mcp_store::Writer;
 use whatsapp_rust::types::events::{
-    BatchOrigin, Connected, ContactUpdate, Disconnected, Event, InboundMessage, LazyHistorySync,
-    MessageBatch,
+    AppStateSyncOrigin, BatchOrigin, Connected, ContactUpdate, Disconnected, Event, InboundMessage,
+    LazyHistorySync, MessageBatch,
 };
 use whatsapp_rust::types::message::{MessageInfo, MessageSource};
 use whatsapp_rust::wacore::net::DisconnectReason;
@@ -635,7 +635,7 @@ async fn contact_updates_store_names_and_lid_mappings() {
         .jid(jid(MARIA))
         .timestamp(at(0))
         .action(Box::new(action))
-        .from_full_sync(false)
+        .sync_origin(AppStateSyncOrigin::Incremental)
         .build();
     handle(&shared, &fake, Event::ContactUpdate(update)).await;
     assert_eq!(

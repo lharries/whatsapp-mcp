@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **`whatsapp-rust` at `36fbb7fd`** ([#199](https://github.com/erwinvaneijk/whatsapp-mcp/issues/199)):
+  the bridge builds against the library's new types for media keys and file
+  digests. The library also tells your own messages apart by phone number and
+  LID separately, and respects restricted groups when sending. Restart the
+  bridge after updating. Its first start adds a table to `session.db`; back up
+  the store first if you may want to go back to an older version.
+
 ## 1.7.1
 
 A new version of the WhatsApp library. Restart the bridge to run it. Its first
