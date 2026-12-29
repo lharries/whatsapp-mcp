@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"math"
 	"math/rand"
@@ -81,6 +82,9 @@ func NewMessageStore() (*MessageStore, error) {
 			file_sha256 BLOB,
 			file_enc_sha256 BLOB,
 			file_length INTEGER,
+			quoted_stanza_id TEXT,
+			quoted_participant TEXT,
+			mentioned_jids TEXT,
 			PRIMARY KEY (id, chat_jid),
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
 		);
@@ -88,6 +92,16 @@ func NewMessageStore() (*MessageStore, error) {
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to create tables: %v", err)
+	}
+
+	// Garante colunas de contexto em bancos SQLite já existentes
+	migrationCols := []string{
+		"ALTER TABLE messages ADD COLUMN quoted_stanza_id TEXT",
+		"ALTER TABLE messages ADD COLUMN quoted_participant TEXT",
+		"ALTER TABLE messages ADD COLUMN mentioned_jids TEXT",
+	}
+	for _, stmt := range migrationCols {
+		_, _ = db.Exec(stmt)
 	}
 
 	return &MessageStore{db: db}, nil
@@ -110,16 +124,35 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 // Store a message in the database
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
 	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
+	return store.StoreMessageWithContext(
+		id, chatJID, sender, content, timestamp, isFromMe,
+		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
+		"", "", nil,
+	)
+}
+
+// StoreMessageWithContext salva a mensagem junto com metadados de citação e menções.
+func (store *MessageStore) StoreMessageWithContext(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
+	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64,
+	quotedStanzaID, quotedParticipant string, mentionedJIDs []string) error {
 	// Only store if there's actual content or media
 	if content == "" && mediaType == "" {
 		return nil
 	}
 
+	var mentionedJSON string
+	if len(mentionedJIDs) > 0 {
+		if b, err := json.Marshal(mentionedJIDs); err == nil {
+			mentionedJSON = string(b)
+		}
+	}
+
 	_, err := store.db.Exec(
 		`INSERT OR REPLACE INTO messages 
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length) 
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, quoted_stanza_id, quoted_participant, mentioned_jids) 
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
+		quotedStanzaID, quotedParticipant, mentionedJSON,
 	)
 	return err
 }
@@ -172,6 +205,78 @@ func (store *MessageStore) GetChats() (map[string]time.Time, error) {
 	return chats, nil
 }
 
+// printStoredChats imprime os chats salvos em store/messages.db para facilitar a configuração de allowed_chats.
+func printStoredChats(groupsOnly bool, filter string) error {
+	dbPath := "store/messages.db"
+	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+		return fmt.Errorf("%s não encontrado; execute a bridge primeiro (go run .) para sincronizar seus chats", dbPath)
+	}
+
+	db, err := sql.Open("sqlite3", "file:"+dbPath+"?mode=ro")
+	if err != nil {
+		return fmt.Errorf("falha ao abrir %s: %w", dbPath, err)
+	}
+	defer db.Close()
+
+	query := "SELECT jid, COALESCE(name, ''), last_message_time FROM chats"
+	var conditions []string
+	var args []interface{}
+
+	if groupsOnly {
+		conditions = append(conditions, "jid LIKE '%@g.us'")
+	}
+	if f := strings.TrimSpace(filter); f != "" {
+		conditions = append(conditions, "(LOWER(jid) LIKE LOWER(?) OR LOWER(COALESCE(name, '')) LIKE LOWER(?))")
+		like := "%" + f + "%"
+		args = append(args, like, like)
+	}
+	if len(conditions) > 0 {
+		query += " WHERE " + strings.Join(conditions, " AND ")
+	}
+	query += " ORDER BY last_message_time DESC"
+
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return fmt.Errorf("falha ao consultar chats: %w", err)
+	}
+	defer rows.Close()
+
+	fmt.Printf("%-34s  %-7s  %-30s  %s\n", "JID", "TIPO", "NOME", "ÚLTIMA MENSAGEM")
+	fmt.Println(strings.Repeat("-", 96))
+
+	count := 0
+	for rows.Next() {
+		var jid, name string
+		var lastTime sql.NullTime
+		if err := rows.Scan(&jid, &name, &lastTime); err != nil {
+			return err
+		}
+		chatType := "DM"
+		if strings.HasSuffix(jid, "@g.us") {
+			chatType = "Grupo"
+		} else if strings.HasSuffix(jid, "@lid") {
+			chatType = "DM(LID)"
+		} else if jid == "status@broadcast" {
+			chatType = "Status"
+		}
+		ts := "-"
+		if lastTime.Valid {
+			ts = lastTime.Time.Local().Format("2006-01-02 15:04")
+		}
+		if name == "" {
+			name = "(sem nome)"
+		}
+		fmt.Printf("%-34s  %-7s  %-30s  %s\n", jid, chatType, name, ts)
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	fmt.Printf("\nTotal: %d chat(s)\n", count)
+	return nil
+}
+
 // Extract text content from a message
 func extractTextContent(msg *waProto.Message) string {
 	if msg == nil {
@@ -187,6 +292,32 @@ func extractTextContent(msg *waProto.Message) string {
 
 	// For now, we're ignoring non-text messages
 	return ""
+}
+
+// extractContextInfo extrai dados de citação e menções do ContextInfo da mensagem.
+func extractContextInfo(msg *waProto.Message) (quotedStanzaID string, quotedParticipant string, mentionedJIDs []string) {
+	if msg == nil {
+		return "", "", nil
+	}
+
+	var ctx *waProto.ContextInfo
+	switch {
+	case msg.GetExtendedTextMessage() != nil:
+		ctx = msg.GetExtendedTextMessage().GetContextInfo()
+	case msg.GetImageMessage() != nil:
+		ctx = msg.GetImageMessage().GetContextInfo()
+	case msg.GetVideoMessage() != nil:
+		ctx = msg.GetVideoMessage().GetContextInfo()
+	case msg.GetDocumentMessage() != nil:
+		ctx = msg.GetDocumentMessage().GetContextInfo()
+	case msg.GetAudioMessage() != nil:
+		ctx = msg.GetAudioMessage().GetContextInfo()
+	}
+
+	if ctx == nil {
+		return "", "", nil
+	}
+	return ctx.GetStanzaID(), ctx.GetParticipant(), ctx.GetMentionedJID()
 }
 
 // SendMessageResponse represents the response for the send message API
@@ -437,13 +568,16 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Extract media info
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
 
+	// Extrai metadados de citação e menções para persistência e gatilhos
+	quotedStanzaID, quotedParticipant, mentionedJIDs := extractContextInfo(msg.Message)
+
 	// Skip if there's no content and no media
 	if content == "" && mediaType == "" {
 		return
 	}
 
 	// Store message in database
-	err = messageStore.StoreMessage(
+	err = messageStore.StoreMessageWithContext(
 		msg.Info.ID,
 		chatJID,
 		sender,
@@ -457,6 +591,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		fileSHA256,
 		fileEncSHA256,
 		fileLength,
+		quotedStanzaID,
+		quotedParticipant,
+		mentionedJIDs,
 	)
 
 	if err != nil {
@@ -795,6 +932,19 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 }
 
 func main() {
+	listChats := flag.Bool("list-chats", false, "Lista chats e IDs salvos em store/messages.db e encerra")
+	groupsOnly := flag.Bool("groups", false, "Quando usado com -list-chats, exibe apenas grupos (@g.us)")
+	chatFilter := flag.String("filter", "", "Quando usado com -list-chats, filtra por nome ou JID")
+	flag.Parse()
+
+	if *listChats {
+		if err := printStoredChats(*groupsOnly, *chatFilter); err != nil {
+			fmt.Fprintf(os.Stderr, "Erro ao listar chats: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
 	logger.Infof("Starting WhatsApp client...")
@@ -842,12 +992,18 @@ func main() {
 	}
 	defer messageStore.Close()
 
+	// Inicializa o auto-responder integrado (lê autoresponder.json se existir)
+	autoResponder := NewAutoResponder(client, logger)
+
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
 			// Process regular messages
 			handleMessage(client, messageStore, v, logger)
+			if autoResponder != nil {
+				autoResponder.HandleIncoming(v)
+			}
 
 		case *events.HistorySync:
 			// Process history sync events
