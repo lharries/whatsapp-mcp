@@ -1,5 +1,7 @@
 # Auto-Responder para WhatsApp (`whatsapp-bridge`)
 
+> 🌐 **Idioma:** Português (BR) | [English](AUTORESPONDER.en.md)
+
 Este módulo integra um auto-responder configurável diretamente na `whatsapp-bridge` (em Go). Ele monitora mensagens recebidas em tempo real e aciona uma CLI de agente de IA (**Antigravity / `agy`**, **Claude Code**, **Codex**, **OpenCode** ou qualquer comando customizado) usando as ferramentas do servidor MCP `whatsapp`.
 
 ## Como funciona
